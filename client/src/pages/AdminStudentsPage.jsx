@@ -192,7 +192,7 @@ export default function AdminStudentsPage() {
             <div className="flex items-center gap-2">
               <FileSpreadsheet className="h-5 w-5 text-emeraldOk" />
               <div>
-                <h2 className="text-sm font-bold text-navy">Bulk Roster Upload (.xlsx, .xls, .csv)</h2>
+                <h2 className="text-sm font-bold text-navy">Bulk Roster Upload (.xlsx, .csv)</h2>
                 <p className="text-xs text-slate-600">
                   Columns are mapped automatically (e.g., <code className="font-mono">reg_number</code>,{' '}
                   <code className="font-mono">roll_no</code>, <code className="font-mono">full_name</code>,{' '}
@@ -234,7 +234,7 @@ export default function AdminStudentsPage() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".xlsx,.xls,.csv"
+              accept=".xlsx,.csv"
               className="hidden"
               onChange={(e) => handleRosterFile(e.target.files?.[0])}
             />

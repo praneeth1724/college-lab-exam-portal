@@ -1,6 +1,6 @@
 const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
-const { getSocketIp } = require('./utils/network');
+const { getSocketIp, isOriginAllowed } = require('./utils/network');
 
 function parseCookies(cookieHeader) {
   const result = {};
@@ -23,13 +23,20 @@ function parseCookies(cookieHeader) {
 function attachSocketServer(httpServer, db, config) {
   const io = new Server(httpServer, {
     cors: {
-      origin: true,
+      origin: false, // Same-origin only; explicit check below handles ALLOWED_ORIGINS
       credentials: true,
+    },
+    allowRequest: (req, callback) => {
+      const origin = req.headers.origin;
+      const host = req.headers.host;
+      if (isOriginAllowed(origin, host, config.ALLOWED_ORIGINS)) {
+        return callback(null, true);
+      }
+      return callback('Cross-origin WebSocket connection rejected', false);
     },
     transports: ['websocket', 'polling'],
   });
 
-  // Track active socket count per student sessionId to prevent flicker on reload
   const sessionSocketCounts = new Map();
 
   function emitMonitorUpdate(batchId, payload = {}) {
@@ -53,6 +60,8 @@ function attachSocketServer(httpServer, db, config) {
       regNumber,
       message: 'Your terminal session was unlocked by the Examiner. Please sign in again.',
     });
+    // Force disconnect sockets belonging to the unlocked terminal session
+    io.in(`session:${sessionId}`).disconnectSockets(true);
     emitMonitorUpdate(batchId, { type: 'session_unlocked', regNumber });
   }
 
@@ -64,12 +73,18 @@ function attachSocketServer(httpServer, db, config) {
     const tryAdmin = (tok) => {
       if (!tok) return false;
       try {
-        const payload = jwt.verify(tok, config.JWT_SECRET);
+        const payload = jwt.verify(tok, config.ADMIN_JWT_SECRET, {
+          algorithms: ['HS256'],
+          issuer: config.JWT_ISSUER,
+          audience: 'admin',
+        });
         if (payload.role === 'admin') {
-          const admin = db.prepare('SELECT id, username FROM admins WHERE id = ?').get(payload.adminId);
-          if (admin) {
+          const admin = db
+            .prepare('SELECT id, username, token_version FROM admins WHERE id = ?')
+            .get(payload.adminId);
+          if (admin && payload.tv === admin.token_version) {
             socket.data.role = 'admin';
-            socket.data.admin = admin;
+            socket.data.admin = { id: admin.id, username: admin.username };
             return true;
           }
         }
@@ -82,13 +97,22 @@ function attachSocketServer(httpServer, db, config) {
     const tryStudent = (tok) => {
       if (!tok) return false;
       try {
-        const payload = jwt.verify(tok, config.JWT_SECRET);
+        const payload = jwt.verify(tok, config.STUDENT_JWT_SECRET, {
+          algorithms: ['HS256'],
+          issuer: config.JWT_ISSUER,
+          audience: 'student',
+        });
         if (payload.role === 'student') {
           const session = db
             .prepare('SELECT * FROM student_sessions WHERE id = ? AND batch_id = ? AND reg_number = ?')
             .get(payload.sessionId, payload.batchId, payload.regNumber);
           const ip = getSocketIp(socket);
-          if (session && session.bound_ip && session.bound_ip === ip) {
+          if (
+            session &&
+            session.bound_ip &&
+            session.bound_ip === ip &&
+            payload.tv === session.token_version
+          ) {
             socket.data.role = 'student';
             socket.data.sessionId = session.id;
             socket.data.batchId = session.batch_id;

@@ -47,6 +47,9 @@ export default function AdminMonitorPage() {
   const [inspectTarget, setInspectTarget] = useState(null);
   const [unlockTarget, setUnlockTarget] = useState(null);
   const [unlocking, setUnlocking] = useState(false);
+  const [forceEndOpen, setForceEndOpen] = useState(false);
+  const [reopenExtendOpen, setReopenExtendOpen] = useState(false);
+  const [batchActionBusy, setBatchActionBusy] = useState(false);
 
   const debounceRef = useRef(null);
 
@@ -142,17 +145,29 @@ export default function AdminMonitorPage() {
 
   const handleBatchAction = async (action, payload = {}) => {
     if (!selectedBatchId) return;
+    setBatchActionBusy(true);
     try {
       if (action === 'extend') {
-        await api.post(`/admin/batches/${selectedBatchId}/extend`, { minutes: 10 });
+        await api.post(`/admin/batches/${selectedBatchId}/extend`, {
+          minutes: 10,
+          reopen: Boolean(payload.reopen),
+        });
         toast.success('Extended batch end time by +10 minutes.');
+        setReopenExtendOpen(false);
       } else {
         await api.post(`/admin/batches/${selectedBatchId}/status`, payload);
         toast.success(`Batch status updated to "${payload.status}".`);
+        setForceEndOpen(false);
       }
       await Promise.all([loadBatches(), loadMonitor(selectedBatchId)]);
     } catch (err) {
-      toast.error(getApiError(err, 'Batch control action failed.'));
+      if (err?.response?.status === 409 && err?.response?.data?.code === 'BATCH_ENDED_REOPEN_REQUIRED') {
+        setReopenExtendOpen(true);
+      } else {
+        toast.error(getApiError(err, 'Batch control action failed.'));
+      }
+    } finally {
+      setBatchActionBusy(false);
     }
   };
 
@@ -363,7 +378,7 @@ export default function AdminMonitorPage() {
                 {batch.effective_status !== 'ended' && (
                   <button
                     type="button"
-                    onClick={() => handleBatchAction('status', { status: 'ended' })}
+                    onClick={() => setForceEndOpen(true)}
                     className="btn-danger !py-1.5 !px-3 !text-xs"
                   >
                     <StopCircle className="h-3.5 w-3.5" /> Force End
@@ -581,6 +596,27 @@ export default function AdminMonitorPage() {
         } (${unlockTarget?.reg_number})? Their assigned question and uploaded files will be preserved, and they will be allowed to sign in from another lab PC.`}
         confirmLabel="Unlock IP Session"
         loading={unlocking}
+      />
+
+      <ConfirmDialog
+        open={forceEndOpen}
+        onClose={() => setForceEndOpen(false)}
+        onConfirm={() => handleBatchAction('status', { status: 'ended' })}
+        title="Force End Examination Batch"
+        message={`Immediately end "${batch?.batch_name}" and lock all student uploads? Students will no longer be able to submit or modify files.`}
+        confirmLabel="Force End Batch"
+        danger
+        loading={batchActionBusy}
+      />
+
+      <ConfirmDialog
+        open={reopenExtendOpen}
+        onClose={() => setReopenExtendOpen(false)}
+        onConfirm={() => handleBatchAction('extend', { reopen: true })}
+        title="Reopen Ended Batch (+10 Min)"
+        message={`"${batch?.batch_name}" is already ended. Reopen it and extend the upload deadline by +10 minutes from now?`}
+        confirmLabel="Reopen & Extend"
+        loading={batchActionBusy}
       />
     </AdminLayout>
   );

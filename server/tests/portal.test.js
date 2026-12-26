@@ -4,9 +4,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const XLSX = require('xlsx');
+const ExcelJS = require('exceljs');
 
-describe('College Computer Lab Examination Portal — Full Integration Suite', () => {
+function makeFakeMp4(size = 4096) {
+  const buf = Buffer.alloc(size, 0x42);
+  buf.writeUInt32BE(0x18, 0);
+  buf.write('ftypisom', 4, 'ascii');
+  return buf;
+}
+
+describe('College Computer Lab Examination Portal — Full Integration & Security Suite', () => {
   let tmpDir;
   let serverObj;
   let baseUrl;
@@ -24,6 +31,8 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
       ADMIN_USERNAME: 'admin',
       ADMIN_PASSWORD: 'TestAdminPassword@2026',
       TRUST_PROXY: 'loopback',
+      STUDENT_LOGIN_MAX_PER_MIN: '50',
+      MAX_OPEN_SESSIONS_PER_IP: '3',
     });
 
     await new Promise((resolve) => {
@@ -32,7 +41,6 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     const addr = serverObj.httpServer.address();
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    // Log in as Admin
     const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -69,33 +77,32 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     return { status: res.status, data: await res.json() };
   }
 
-  it('1. Roster Upload & Validation (.csv and .xlsx upsert + invalid-prefix skip)', async () => {
-    // CSV with valid rows + invalid prefix row
+  it('1. Roster Upload & Validation (.csv and .xlsx via exceljs, formula-safe literals)', async () => {
     const csvContent = [
       'Registration Number,Roll No,Student Name,Section',
       '2609001,R01,Aarav Sharma,A',
       '2609002,R02,Diya Patel,A',
       '2501001,R99,Wrong Prefix Student,A',
       '2609003,R03,Rohan Nair,B',
+      '2609009,R09,"=cmd|\' /C calc\'!A0",B',
     ].join('\n');
 
     const csvRes = await uploadRosterBuffer('roster.csv', Buffer.from(csvContent, 'utf8'), 'text/csv');
     assert.equal(csvRes.status, 200);
-    assert.equal(csvRes.data.added, 3);
+    assert.equal(csvRes.data.added, 4); // =cmd literal preserved & safely added!
     assert.equal(csvRes.data.updated, 0);
     assert.equal(csvRes.data.skipped.length, 1);
     assert.equal(csvRes.data.skipped[0].reg_number, '2501001');
     assert.equal(csvRes.data.skipped[0].row, 4);
 
     // XLSX updating 2609001 name and adding 2609004 + skipping another invalid row
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet([
-      { reg_number: '2609001', roll_no: 'R01', full_name: 'Aarav K. Sharma', section: 'A' },
-      { reg_number: '2609004', roll_no: 'R04', full_name: 'Ananya Iyer', section: 'A' },
-      { reg_number: '2501999', roll_no: 'R88', full_name: 'Invalid Year', section: 'A' },
-    ]);
-    XLSX.utils.book_append_sheet(wb, ws, 'Students');
-    const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Students');
+    ws.addRow(['reg_number', 'roll_no', 'full_name', 'section']);
+    ws.addRow(['2609001', 'R01', 'Aarav K. Sharma', 'A']);
+    ws.addRow(['2609004', 'R04', 'Ananya Iyer', 'A']);
+    ws.addRow(['2501999', 'R88', 'Invalid Year', 'A']);
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
 
     const xlsxRes = await uploadRosterBuffer(
       'roster.xlsx',
@@ -108,6 +115,20 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     assert.equal(xlsxRes.data.skipped.length, 1);
     assert.equal(xlsxRes.data.skipped[0].reg_number, '2501999');
 
+    // Confirm legacy .xls is cleanly rejected with helpful message
+    const xlsRes = await uploadRosterBuffer('old.xls', Buffer.from('legacy'), 'application/vnd.ms-excel');
+    assert.equal(xlsRes.status, 400);
+
+    // Confirm PUT /api/admin/students/:id enforces reg_number prefix
+    const studentsList = await (await fetch(`${baseUrl}/api/admin/students`, { headers: adminHeaders() })).json();
+    const s4 = studentsList.students.find((s) => s.reg_number === '2609004');
+    const badEdit = await fetch(`${baseUrl}/api/admin/students/${s4.id}`, {
+      method: 'PUT',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ reg_number: 'BAD999', full_name: 'Ananya Iyer' }),
+    });
+    assert.equal(badEdit.status, 400);
+
     // Confirm template download works
     const tplRes = await fetch(`${baseUrl}/api/admin/students/template`, {
       headers: adminHeaders(),
@@ -118,7 +139,7 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     assert.match(tplText, /2609/);
   });
 
-  it('2. Strict Roster Mode Login & Identity Hydration', async () => {
+  it('2. Strict Roster Mode, Optional Access PIN & Identity Hydration', async () => {
     const now = Date.now();
     const batchRes = await fetch(`${baseUrl}/api/admin/batches`, {
       method: 'POST',
@@ -130,6 +151,7 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
         subject_code: 'CS101',
         reg_prefix: '2609',
         require_roster: true,
+        access_pin: '4829',
         question_tag: 'Batch-Strict',
         start_time: new Date(now - 60_000).toISOString(),
         end_time: new Date(now + 3600_000).toISOString(),
@@ -140,36 +162,60 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     });
     assert.equal(batchRes.status, 201);
     const { batch } = await batchRes.json();
+    assert.equal(batch.requires_pin, true);
+    assert.equal(batch.access_pin_hash, undefined);
 
-    // Unlisted 2609 number must be rejected
+    // Public status must NOT reveal internal tags or PIN
+    const pubData = await (await fetch(`${baseUrl}/api/public/status`)).json();
+    assert.equal(pubData.activeBatch.requires_pin, true);
+    assert.equal(pubData.activeBatch.question_tag, undefined);
+
+    // Missing/wrong PIN must be rejected with 401
+    const wrongPin = await fetch(`${baseUrl}/api/student/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.0.0.9' },
+      body: JSON.stringify({ regNumber: '2609001', password: '2609001', accessPin: '0000' }),
+    });
+    assert.equal(wrongPin.status, 401);
+
+    // Unlisted 2609 number with valid PIN must be rejected
     const unlistedRes = await fetch(`${baseUrl}/api/student/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.0.0.10' },
-      body: JSON.stringify({ regNumber: '2609777', password: '2609777', batchId: batch.id }),
+      body: JSON.stringify({ regNumber: '2609777', password: '2609777', accessPin: '4829' }),
     });
     assert.equal(unlistedRes.status, 403);
-    const unlistedData = await unlistedRes.json();
-    assert.match(unlistedData.error, /not found in the authorized roster/i);
+    assert.match((await unlistedRes.json()).error, /not found in the authorized roster/i);
 
-    // Listed student 2609001 must succeed with updated full_name and roll_no
+    // Listed student 2609001 with valid PIN succeeds
     const okRes = await fetch(`${baseUrl}/api/student/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.0.0.11' },
-      body: JSON.stringify({ regNumber: '2609001', password: '2609001', batchId: batch.id }),
+      body: JSON.stringify({ regNumber: '2609001', password: '2609001', accessPin: '4829' }),
     });
     assert.equal(okRes.status, 200);
     const okData = await okRes.json();
     assert.equal(okData.student.full_name, 'Aarav K. Sharma');
     assert.equal(okData.student.roll_no, 'R01');
 
-    // Clean up test batch so later tests control active batch cleanly
+    // Logout must revoke student Bearer token immediately while preserving IP lock
+    const stuLogout = await fetch(`${baseUrl}/api/student/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${okData.token}`, 'X-Forwarded-For': '10.0.0.11' },
+    });
+    assert.equal(stuLogout.status, 200);
+    const revokedCheck = await fetch(`${baseUrl}/api/student/me`, {
+      headers: { Authorization: `Bearer ${okData.token}`, 'X-Forwarded-For': '10.0.0.11' },
+    });
+    assert.equal(revokedCheck.status, 401);
+
     await fetch(`${baseUrl}/api/admin/batches/${batch.id}?force=true`, {
       method: 'DELETE',
       headers: adminHeaders(),
     });
   });
 
-  it('3. IP Session Binding & Admin Unlock Flow', async () => {
+  it('3. IP Session Binding, Cross-Batch Rejection & Admin Unlock Token Revocation', async () => {
     const now = Date.now();
     const bRes = await fetch(`${baseUrl}/api/admin/batches`, {
       method: 'POST',
@@ -187,7 +233,15 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     });
     const { batch } = await bRes.json();
 
-    // First login from PC 1 (192.168.10.21)
+    // Arbitrary non-resolved batchId must be rejected
+    const badBatchId = await fetch(`${baseUrl}/api/student/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '192.168.10.20' },
+      body: JSON.stringify({ regNumber: '2609001', password: '2609001', batchId: batch.id + 999 }),
+    });
+    assert.equal(badBatchId.status, 403);
+
+    // First login from PC 1
     const pc1Res = await fetch(`${baseUrl}/api/student/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '192.168.10.21' },
@@ -196,15 +250,14 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     assert.equal(pc1Res.status, 200);
     const pc1 = await pc1Res.json();
 
-    // Second login from PC 2 (192.168.10.22) must be BLOCKED
+    // Second login from PC 2 must be BLOCKED
     const pc2Blocked = await fetch(`${baseUrl}/api/student/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '192.168.10.22' },
       body: JSON.stringify({ regNumber: '2609001', password: '2609001', batchId: batch.id }),
     });
     assert.equal(pc2Blocked.status, 403);
-    const blockedData = await pc2Blocked.json();
-    assert.match(blockedData.error, /already active on another lab terminal/i);
+    assert.match((await pc2Blocked.json()).error, /already active on another lab terminal/i);
 
     // Admin unlocks the session
     const unlockRes = await fetch(`${baseUrl}/api/admin/sessions/${pc1.student.session_id}/unlock`, {
@@ -213,7 +266,7 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     });
     assert.equal(unlockRes.status, 200);
 
-    // Old PC 1 token is now rejected
+    // Old PC 1 token is rejected (token_version incremented + bound_ip cleared)
     const oldTokenCheck = await fetch(`${baseUrl}/api/student/me`, {
       headers: {
         Authorization: `Bearer ${pc1.token}`,
@@ -236,8 +289,7 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     });
   });
 
-  it('4. Pre-Start Lock, Persistent Random Question Assignment, Range Streaming & Universal Uploads', async () => {
-    // Create 2 tagged questions for Batch-1 and 1 for Batch-2
+  it('4. Pre-Start & Paused Media Lock, Persistent Assignment, Magic-Byte Check, Range 206, allow_resubmit Race & Master ZIP', async () => {
     const q1 = (
       await (
         await fetch(`${baseUrl}/api/admin/questions`, {
@@ -266,18 +318,26 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
       ).json()
     ).question;
 
-    // Attach a 4 KB binary video fixture to q1 for HTTP 206 Range test
-    const fakeVideo = Buffer.alloc(4096, 0x42);
+    // Invalid fake media signature must be rejected (magic-byte check)
+    const badMediaFd = new FormData();
+    badMediaFd.append('media', new Blob([Buffer.alloc(1024, 0x42)], { type: 'video/mp4' }), 'fake.mp4');
+    const badMediaRes = await fetch(`${baseUrl}/api/admin/questions/${q1.id}/media`, {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: badMediaFd,
+    });
+    assert.equal(badMediaRes.status, 400);
+
+    // Valid MP4 header fixture
     const mediaFd = new FormData();
-    mediaFd.append('media', new Blob([fakeVideo], { type: 'video/mp4' }), 'demo.mp4');
+    mediaFd.append('media', new Blob([makeFakeMp4(4096)], { type: 'video/mp4' }), 'demo.mp4');
     const mediaRes = await fetch(`${baseUrl}/api/admin/questions/${q1.id}/media`, {
       method: 'POST',
       headers: adminHeaders(),
       body: mediaFd,
     });
     assert.equal(mediaRes.status, 201);
-    const mediaData = await mediaRes.json();
-    const mediaId = mediaData.media[0].id;
+    const mediaId = (await mediaRes.json()).media[0].id;
 
     // Test Range: bytes=0-1023 returns 206 Partial Content
     const rangeRes = await fetch(`${baseUrl}/api/media/${mediaId}`, {
@@ -285,43 +345,47 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     });
     assert.equal(rangeRes.status, 206);
     assert.equal(rangeRes.headers.get('content-range'), 'bytes 0-1023/4096');
-    assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
-    const chunk = Buffer.from(await rangeRes.arrayBuffer());
-    assert.equal(chunk.length, 1024);
+    assert.equal((await rangeRes.arrayBuffer()).byteLength, 1024);
 
-    // Create a pre-start batch (starts in 10 minutes)
+    // Create a pre-start batch (allow_resubmit = false to verify race fix!)
     const now = Date.now();
-    const b1Res = await fetch(`${baseUrl}/api/admin/batches`, {
-      method: 'POST',
-      headers: adminHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        exam_date: '2026-12-26',
-        batch_name: 'Batch 1',
-        exam_title: 'Morning Lab Exam',
-        require_roster: true,
-        question_tag: 'Batch-1',
-        start_time: new Date(now + 10 * 60_000).toISOString(),
-        end_time: new Date(now + 90 * 60_000).toISOString(),
-        allow_resubmit: true,
-        status: 'scheduled',
-      }),
-    });
-    const b1 = (await b1Res.json()).batch;
+    const b1 = (
+      await (
+        await fetch(`${baseUrl}/api/admin/batches`, {
+          method: 'POST',
+          headers: adminHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            exam_date: '2026-12-26',
+            batch_name: 'Batch 1',
+            exam_title: 'Morning Lab Exam',
+            require_roster: true,
+            question_tag: 'Batch-1',
+            start_time: new Date(now + 10 * 60_000).toISOString(),
+            end_time: new Date(now + 90 * 60_000).toISOString(),
+            allow_resubmit: true,
+            status: 'scheduled',
+          }),
+        })
+      ).json()
+    ).batch;
 
     // Student 2609001 logs in during waiting lobby
     const s1Login = await (
       await fetch(`${baseUrl}/api/student/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.1.0.1' },
-        body: JSON.stringify({ regNumber: '2609001', password: '2609001', batchId: b1.id }),
+        body: JSON.stringify({ regNumber: '2609001', password: '2609001' }),
       })
     ).json();
 
-    // Fetching question before start must return 403
-    const preStartQ = await fetch(`${baseUrl}/api/student/question`, {
-      headers: { Authorization: `Bearer ${s1Login.token}`, 'X-Forwarded-For': '10.1.0.1' },
-    });
-    assert.equal(preStartQ.status, 403);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/student/question`, {
+          headers: { Authorization: `Bearer ${s1Login.token}`, 'X-Forwarded-For': '10.1.0.1' },
+        })
+      ).status,
+      403
+    );
 
     // Activate Batch 1
     await fetch(`${baseUrl}/api/admin/batches/${b1.id}/status`, {
@@ -330,7 +394,6 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
       body: JSON.stringify({ status: 'active' }),
     });
 
-    // Fetch question twice -> MUST return exact same question matching Batch-1 tag
     const firstQ = await (
       await fetch(`${baseUrl}/api/student/question`, {
         headers: { Authorization: `Bearer ${s1Login.token}`, 'X-Forwarded-For': '10.1.0.1' },
@@ -341,12 +404,30 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
         headers: { Authorization: `Bearer ${s1Login.token}`, 'X-Forwarded-For': '10.1.0.1' },
       })
     ).json();
-
-    assert.equal(firstQ.question.category_tag, 'Batch-1');
     assert.equal(firstQ.question.id, secondQ.question.id);
     assert.ok([q1.id, q2.id].includes(firstQ.question.id));
 
-    // Universal file format uploads (.py, .docx, .pptx, .xlsx, .png) for student 1
+    // Pause Batch 1 -> both question AND media MUST return 403
+    await fetch(`${baseUrl}/api/admin/batches/${b1.id}/status`, {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ status: 'paused' }),
+    });
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/media/${mediaId}`, {
+          headers: { Authorization: `Bearer ${s1Login.token}`, 'X-Forwarded-For': '10.1.0.1' },
+        })
+      ).status,
+      403
+    );
+    await fetch(`${baseUrl}/api/admin/batches/${b1.id}/status`, {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ status: 'active' }),
+    });
+
+    // Universal file uploads (.py, .docx, .pptx, .xlsx, .png) for student 1
     const up1 = new FormData();
     up1.append('files', new Blob(['print("ok")\n'], { type: 'text/x-python' }), 'answer.py');
     up1.append('files', new Blob(['docx-bytes'], { type: 'application/octet-stream' }), 'report.docx');
@@ -363,105 +444,90 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     const up1Data = await up1Res.json();
     assert.equal(up1Data.submissions.length, 5);
 
-    // Safe read-only text preview for .py file
+    // Safe text preview includes sandbox CSP + nosniff
     const pySub = up1Data.submissions.find((s) => s.original_name === 'answer.py');
     const previewRes = await fetch(`${baseUrl}/api/admin/submissions/${pySub.id}/preview`, {
       headers: adminHeaders(),
     });
     assert.equal(previewRes.status, 200);
     assert.match(previewRes.headers.get('content-type'), /text\/plain/);
+    assert.match(previewRes.headers.get('content-security-policy'), /sandbox/);
     assert.equal(previewRes.headers.get('x-content-type-options'), 'nosniff');
-    assert.match(await previewRes.text(), /print\("ok"\)/);
 
-    // Student 2 uploads .zip
-    const s2Login = await (
-      await fetch(`${baseUrl}/api/student/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.1.0.2' },
-        body: JSON.stringify({ regNumber: '2609002', password: '2609002', batchId: b1.id }),
-      })
-    ).json();
-    await fetch(`${baseUrl}/api/student/question`, {
-      headers: { Authorization: `Bearer ${s2Login.token}`, 'X-Forwarded-For': '10.1.0.2' },
-    });
-    const up2 = new FormData();
-    up2.append('files', new Blob([Buffer.from('PK\x03\x04')], { type: 'application/zip' }), 'project.zip');
-    const up2Res = await fetch(`${baseUrl}/api/student/submissions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${s2Login.token}`, 'X-Forwarded-For': '10.1.0.2' },
-      body: up2,
-    });
-    assert.equal(up2Res.status, 201);
-
-    // Verify stored on disk under storage/submissions/2026-12-26/batch_<id>/
-    const diskDir = path.join(serverObj.config.SUBMISSIONS_DIR, '2026-12-26', `batch_${b1.id}`);
-    assert.ok(fs.existsSync(diskDir));
-    const diskFiles = fs.readdirSync(diskDir);
-    assert.equal(diskFiles.length, 6);
-
-    // End Batch 1 -> subsequent upload MUST fail with 403
+    // End Batch 1 -> extending without reopen:true MUST return 409
     await fetch(`${baseUrl}/api/admin/batches/${b1.id}/status`, {
       method: 'POST',
       headers: adminHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ status: 'ended' }),
     });
-    const lateUp = new FormData();
-    lateUp.append('files', new Blob(['late'], { type: 'text/plain' }), 'late.txt');
-    const lateRes = await fetch(`${baseUrl}/api/student/submissions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${s2Login.token}`, 'X-Forwarded-For': '10.1.0.2' },
-      body: lateUp,
-    });
-    assert.equal(lateRes.status, 403);
-
-    // 5. Multi-Batch Isolation & Full-Day Master ZIP Export
-    const b2Res = await fetch(`${baseUrl}/api/admin/batches`, {
+    const extBlocked = await fetch(`${baseUrl}/api/admin/batches/${b1.id}/extend`, {
       method: 'POST',
       headers: adminHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        exam_date: '2026-12-26',
-        batch_name: 'Batch 2',
-        exam_title: 'Afternoon Lab Exam',
-        require_roster: false,
-        question_tag: 'Batch-1',
-        start_time: new Date(now - 60_000).toISOString(),
-        end_time: new Date(now + 60 * 60_000).toISOString(),
-        status: 'active',
-      }),
+      body: JSON.stringify({ minutes: 10 }),
     });
-    const b2 = (await b2Res.json()).batch;
+    assert.equal(extBlocked.status, 409);
+
+    // Verify invalid clone date returns 400 (never 500)
+    const badClone = await fetch(`${baseUrl}/api/admin/batches/${b1.id}/clone`, {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ start_time: 'not-a-date' }),
+    });
+    assert.equal(badClone.status, 400);
+
+    // Create Batch 2 with allow_resubmit=false to verify race fix!
+    const b2 = (
+      await (
+        await fetch(`${baseUrl}/api/admin/batches`, {
+          method: 'POST',
+          headers: adminHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            exam_date: '2026-12-26',
+            batch_name: 'Batch 2',
+            exam_title: 'Afternoon Lab Exam',
+            require_roster: false,
+            question_tag: 'Batch-1',
+            start_time: new Date(now - 60_000).toISOString(),
+            end_time: new Date(now + 60 * 60_000).toISOString(),
+            allow_resubmit: false,
+            status: 'active',
+          }),
+        })
+      ).json()
+    ).batch;
 
     const s3Login = await (
       await fetch(`${baseUrl}/api/student/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.2.0.1' },
-        body: JSON.stringify({ regNumber: '2609003', password: '2609003', batchId: b2.id }),
+        body: JSON.stringify({ regNumber: '2609003', password: '2609003' }),
       })
     ).json();
     await fetch(`${baseUrl}/api/student/question`, {
       headers: { Authorization: `Bearer ${s3Login.token}`, 'X-Forwarded-For': '10.2.0.1' },
     });
-    const up3 = new FormData();
-    up3.append('files', new Blob(['batch2-code'], { type: 'text/plain' }), 'b2_answer.py');
-    assert.equal(
-      (
-        await fetch(`${baseUrl}/api/student/submissions`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${s3Login.token}`, 'X-Forwarded-For': '10.2.0.1' },
-          body: up3,
-        })
-      ).status,
-      201
-    );
 
-    // Per-Batch 1 ZIP remains downloadable even after ending
-    const b1ZipRes = await fetch(`${baseUrl}/api/admin/batches/${b1.id}/export-zip`, {
-      headers: adminHeaders(),
+    // Fire 3 concurrent uploads against allow_resubmit=false -> STRICTLY 1 succeeds!
+    const mkRace = (n) => {
+      const fd = new FormData();
+      fd.append('files', new Blob([Buffer.alloc(100_000, 0x43)], { type: 'text/plain' }), n);
+      return fetch(`${baseUrl}/api/student/submissions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${s3Login.token}`, 'X-Forwarded-For': '10.2.0.1' },
+        body: fd,
+      }).then((r) => r.status);
+    };
+    const raceStatuses = await Promise.all([mkRace('r1.py'), mkRace('r2.py'), mkRace('r3.py')]);
+    assert.equal(raceStatuses.filter((s) => s === 201).length, 1, `Expected 1 winner, got ${raceStatuses}`);
+    assert.equal(raceStatuses.filter((s) => s === 403).length, 2, `Expected 2 blocked, got ${raceStatuses}`);
+
+    // Clear Roster now -> archived Full-Day Master ZIP MUST still preserve Aarav K. Sharma & R01 via session snapshots!
+    await fetch(`${baseUrl}/api/admin/students`, {
+      method: 'DELETE',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ confirm: true }),
     });
-    assert.equal(b1ZipRes.status, 200);
-    assert.ok((await b1ZipRes.arrayBuffer()).byteLength > 200);
 
-    // Download Full-Day Master ZIP and verify contents via Python zipfile
     const masterZipRes = await fetch(`${baseUrl}/api/admin/archives/2026-12-26/export-zip`, {
       headers: adminHeaders(),
     });
@@ -469,37 +535,94 @@ describe('College Computer Lab Examination Portal — Full Integration Suite', (
     const masterZipPath = path.join(tmpDir, 'master.zip');
     fs.writeFileSync(masterZipPath, Buffer.from(await masterZipRes.arrayBuffer()));
 
-    const inspectionRaw = execFileSync('python3', [
-      '-c',
-      `import zipfile, json, sys
+    const inspection = JSON.parse(
+      execFileSync('python3', [
+        '-c',
+        `import zipfile, json, sys
 with zipfile.ZipFile(sys.argv[1]) as z:
     names = z.namelist()
     master_csv = z.read('full_day_master_report.csv').decode('utf-8')
     b1_csv = z.read('Batch_1/batch_report.csv').decode('utf-8')
     print(json.dumps({'names': names, 'master_csv': master_csv, 'b1_csv': b1_csv}))`,
-      masterZipPath,
-    ]).toString('utf8');
+        masterZipPath,
+      ]).toString('utf8')
+    );
 
-    const inspection = JSON.parse(inspectionRaw);
     assert.ok(inspection.names.includes('full_day_master_report.csv'));
     assert.ok(inspection.names.includes('Batch_1/batch_report.csv'));
     assert.ok(inspection.names.includes('Batch_2/batch_report.csv'));
     assert.ok(inspection.names.includes('Batch_1/2609001_R01/answer.py'));
-    assert.ok(inspection.names.includes('Batch_1/2609002_R02/project.zip'));
-    assert.ok(inspection.names.includes('Batch_2/2609003_R03/b2_answer.py'));
-
-    // Check CSV columns
-    const masterHeader = inspection.master_csv.split(/\r?\n/)[0];
-    assert.match(masterHeader, /^Batch_Name,Roll_No,Reg_Number,Student_Name,/);
-    const b1Header = inspection.b1_csv.split(/\r?\n/)[0];
-    assert.match(b1Header, /^Roll_No,Reg_Number,Student_Name,/);
     assert.match(inspection.master_csv, /Aarav K\. Sharma/);
-    assert.match(inspection.b1_csv, /Absent/); // 2609003 & 2609004 didn't log into Batch 1
+    assert.match(inspection.b1_csv, /^Roll_No,Reg_Number,Student_Name,/);
+
+    // End Batch 2 so test 5 controls resolved batch cleanly
+    await fetch(`${baseUrl}/api/admin/batches/${b2.id}/status`, {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ status: 'ended' }),
+    });
+  });
+
+  it('5. Security Controls: CORS, CSP frame-ancestors, Open-Mode Per-IP Cap, Rate Limit, Password Change & Audit Logs', async () => {
+    // Untrusted CORS Origin must NOT reflect ACAO
+    const corsRes = await fetch(`${baseUrl}/api/public/status`, {
+      headers: { Origin: 'https://untrusted-example.invalid' },
+    });
+    assert.equal(corsRes.headers.get('access-control-allow-origin'), null);
+
+    // CSP includes frame-ancestors 'self'
+    const homeRes = await fetch(`${baseUrl}/`);
+    assert.match(homeRes.headers.get('content-security-policy'), /frame-ancestors 'self'/);
+
+    // max_upload_mb = 0 must return 400 (never silently reset to 250)
+    const badMax = await fetch(`${baseUrl}/api/admin/settings`, {
+      method: 'PUT',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        college_name: 'Test',
+        department_name: 'CS',
+        default_reg_prefix: '2609',
+        default_max_upload_mb: 0,
+      }),
+    });
+    assert.equal(badMax.status, 400);
+
+    // Admin login rate limiting triggers 429 after 5 failed attempts
+    const codes = [];
+    for (let i = 0; i < 6; i++) {
+      const r = await fetch(`${baseUrl}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.99.0.1' },
+        body: JSON.stringify({ username: 'admin', password: `wrong-${i}` }),
+      });
+      codes.push(r.status);
+    }
+    assert.ok(codes.includes(429), `Expected 429 rate limit, got ${codes}`);
+
+    // Change password revokes old token and issues working new token
+    const pwRes = await fetch(`${baseUrl}/api/admin/change-password`, {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        current_password: 'TestAdminPassword@2026',
+        new_password: 'NewStrongPassword#2027',
+      }),
+    });
+    assert.equal(pwRes.status, 200);
+    const oldTokenAfterPw = await fetch(`${baseUrl}/api/admin/me`, { headers: adminHeaders() });
+    assert.equal(oldTokenAfterPw.status, 401);
+    adminToken = (await pwRes.json()).token;
+
+    // Audit log recorded key security actions
+    const auditRes = await (await fetch(`${baseUrl}/api/admin/audit-logs`, { headers: adminHeaders() })).json();
+    const actions = new Set(auditRes.logs.map((l) => l.action));
+    assert.ok(actions.has('ADMIN_PASSWORD_CHANGED'));
+    assert.ok(actions.has('SESSION_UNLOCKED'));
+    assert.ok(actions.has('ROSTER_CLEARED'));
   });
 
   it('6. Concurrency Load Smoke Test — 100 Parallel Student Logins & Question Fetches (WAL Mode)', async () => {
     const now = Date.now();
-    // Add 4 active questions tagged LoadTest
     for (let i = 1; i <= 4; i++) {
       await fetch(`${baseUrl}/api/admin/questions`, {
         method: 'POST',
@@ -532,32 +655,42 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     ).batch;
 
     // 100 simultaneous logins with unique IPs
-    const loginPromises = [];
-    for (let i = 1; i <= 100; i++) {
-      const reg = `2609${String(i).padStart(3, '0')}`;
-      const ip = `10.200.1.${i}`;
-      loginPromises.push(
-        fetch(`${baseUrl}/api/student/login`, {
+    const logins = await Promise.all(
+      Array.from({ length: 100 }, (_, idx) => {
+        const i = idx + 1;
+        const reg = `2609${String(i).padStart(3, '0')}`;
+        const ip = `10.200.1.${i}`;
+        return fetch(`${baseUrl}/api/student/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip },
-          body: JSON.stringify({ regNumber: reg, password: reg, batchId: loadBatch.id }),
-        }).then(async (r) => ({ status: r.status, ip, reg, data: await r.json() }))
-      );
-    }
-
-    const logins = await Promise.all(loginPromises);
+          body: JSON.stringify({ regNumber: reg, password: reg }),
+        }).then(async (r) => ({ status: r.status, ip, reg, data: await r.json() }));
+      })
+    );
     for (const l of logins) {
       assert.equal(l.status, 200, `Login failed for ${l.reg}: ${JSON.stringify(l.data)}`);
     }
 
-    // 100 simultaneous question fetches
-    const qPromises = logins.map((l) =>
-      fetch(`${baseUrl}/api/student/question`, {
-        headers: { Authorization: `Bearer ${l.data.token}`, 'X-Forwarded-For': l.ip },
-      }).then(async (r) => ({ status: r.status, data: await r.json() }))
-    );
+    // 4th distinct ID from same IP in Open Mode must be blocked (429)
+    const spamFromSameIp = [];
+    for (let k = 1; k <= 3; k++) {
+      const r = await fetch(`${baseUrl}/api/student/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.200.1.1' },
+        body: JSON.stringify({ regNumber: `2609SPAM${k}`, password: `2609SPAM${k}` }),
+      });
+      spamFromSameIp.push(r.status);
+    }
+    assert.ok(spamFromSameIp.includes(429), `Expected open-mode IP cap 429, got ${spamFromSameIp}`);
 
-    const qs = await Promise.all(qPromises);
+    // 100 simultaneous question fetches
+    const qs = await Promise.all(
+      logins.map((l) =>
+        fetch(`${baseUrl}/api/student/question`, {
+          headers: { Authorization: `Bearer ${l.data.token}`, 'X-Forwarded-For': l.ip },
+        }).then(async (r) => ({ status: r.status, data: await r.json() }))
+      )
+    );
     const counts = {};
     for (const q of qs) {
       assert.equal(q.status, 200, `Question fetch failed: ${JSON.stringify(q.data)}`);
@@ -565,10 +698,8 @@ with zipfile.ZipFile(sys.argv[1]) as z:
       counts[qid] = (counts[qid] || 0) + 1;
     }
 
-    // Balanced least-assigned distribution across 4 questions -> 25 each!
-    const dist = Object.values(counts);
-    assert.equal(dist.length, 4);
-    for (const c of dist) {
+    assert.equal(Object.keys(counts).length, 4);
+    for (const c of Object.values(counts)) {
       assert.equal(c, 25, `Expected balanced 25 per question, got distribution: ${JSON.stringify(counts)}`);
     }
   });

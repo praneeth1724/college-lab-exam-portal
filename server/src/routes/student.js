@@ -1,9 +1,9 @@
 const express = require('express');
 const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const multer = require('multer');
 const { ensureDir } = require('../config');
+const { getClientIp } = require('../utils/network');
 const {
   computeEffectiveBatchStatus,
   assignQuestionAtomically,
@@ -15,6 +15,7 @@ const {
   sanitizeFolderName,
   resolveSafePath,
   safeUnlink,
+  hasEnoughDiskSpace,
   streamWithRange,
 } = require('../utils/files');
 
@@ -102,10 +103,10 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
     });
   });
 
-  // ---- HTTP Range Media Streaming (Images & Videos) ----
+  // ---- HTTP Range Media Streaming (Blocked when waiting OR paused) ----
   router.get('/media/:mediaId', authMiddleware.optionalAdminOrStudent, (req, res) => {
     const mediaId = Number(req.params.mediaId);
-    if (!Number.isInteger(mediaId)) {
+    if (!Number.isInteger(mediaId) || mediaId <= 0) {
       return res.status(400).json({ error: 'Invalid media ID.' });
     }
 
@@ -114,11 +115,13 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
       return res.status(404).json({ error: 'Media attachment not found.' });
     }
 
-    // If requester is a student, ensure they are allowed to view this question's media
     if (!req.admin) {
       const effectiveStatus = computeEffectiveBatchStatus(req.batch, Date.now());
       if (effectiveStatus === 'waiting') {
         return res.status(403).json({ error: 'Exam has not started' });
+      }
+      if (effectiveStatus === 'paused') {
+        return res.status(403).json({ error: 'Exam is currently paused by the Examiner.' });
       }
       if (req.session.assigned_question_id !== media.question_id) {
         return res.status(403).json({ error: 'You are not authorized to access this media file.' });
@@ -192,6 +195,11 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
     if (!req.session.assigned_question_id) {
       return res.status(400).json({ error: 'No assigned question found yet. Reload your exam page.' });
     }
+    if (!hasEnoughDiskSpace(config.SUBMISSIONS_DIR, config.MIN_FREE_DISK_MB)) {
+      return res.status(507).json({
+        error: 'Server storage is critically low. Please alert the Examiner immediately.',
+      });
+    }
 
     const existingCount = db
       .prepare('SELECT COUNT(*) AS cnt FROM submissions WHERE batch_id = ? AND reg_number = ?')
@@ -210,7 +218,9 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
     }
 
     req._existingSubCount = existingCount;
-    req._remainingFileSlots = config.MAX_FILES_PER_STUDENT - existingCount;
+    req._remainingFileSlots = req.batch.allow_resubmit
+      ? config.MAX_FILES_PER_STUDENT - existingCount
+      : config.MAX_FILES_PER_STUDENT;
     return next();
   }
 
@@ -226,7 +236,6 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
 
     uploader(req, res, (err) => {
       if (err) {
-        // Clean up any partial files written before the error
         if (Array.isArray(req.files)) {
           for (const f of req.files) safeUnlink(f.path);
         }
@@ -260,22 +269,8 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
         return res.status(400).json({ error: 'Please select at least one file to upload.' });
       }
 
-      // Re-verify exam window at commit time in case batch closed mid-upload
-      const freshBatch = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(req.batch.id);
-      const effectiveAfter = computeEffectiveBatchStatus(freshBatch, Date.now());
-      if (effectiveAfter !== 'active') {
-        for (const f of files) safeUnlink(f.path);
-        return res.status(403).json({
-          error:
-            effectiveAfter === 'ended'
-              ? 'Exam window closed while uploading. Your upload was not recorded.'
-              : 'Exam is not currently accepting uploads.',
-        });
-      }
-
+      const clientIp = getClientIp(req);
       const nowIso = new Date().toISOString();
-      const safeDate = sanitizeFolderName(freshBatch.exam_date, 'unknown_date');
-      const relativePrefix = path.posix.join(safeDate, `batch_${freshBatch.id}`);
 
       const insertStmt = db.prepare(
         `INSERT INTO submissions (
@@ -284,16 +279,71 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
       );
 
       let insertedRows;
+      let freshBatchId;
       try {
         const tx = db.transaction(() => {
+          // Re-verify batch status, IP lock, token version, and allow_resubmit atomically at commit time
+          const freshBatch = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(req.batch.id);
+          if (!freshBatch) {
+            const e = new Error('Examination batch no longer exists.');
+            e.statusCode = 404;
+            throw e;
+          }
+          const effectiveAfter = computeEffectiveBatchStatus(freshBatch, Date.now());
+          if (effectiveAfter !== 'active') {
+            const e = new Error(
+              effectiveAfter === 'ended'
+                ? 'Exam window closed while uploading. Your upload was not recorded.'
+                : 'Exam is not currently accepting uploads.'
+            );
+            e.statusCode = 403;
+            throw e;
+          }
+
+          const freshSession = db
+            .prepare('SELECT * FROM student_sessions WHERE id = ?')
+            .get(req.session.id);
+          if (
+            !freshSession ||
+            !freshSession.bound_ip ||
+            freshSession.bound_ip !== clientIp ||
+            freshSession.token_version !== req.tokenVersion
+          ) {
+            const e = new Error(
+              'Your terminal session was unlocked or signed out while uploading. Upload cancelled.'
+            );
+            e.statusCode = 401;
+            throw e;
+          }
+
+          if (!freshSession.assigned_question_id) {
+            const e = new Error('No assigned question found for your session.');
+            e.statusCode = 400;
+            throw e;
+          }
+
           const currentCount = db
             .prepare('SELECT COUNT(*) AS cnt FROM submissions WHERE batch_id = ? AND reg_number = ?')
             .get(freshBatch.id, req.student.reg_number).cnt;
-          if (currentCount + files.length > config.MAX_FILES_PER_STUDENT) {
-            throw new Error(
-              `Maximum of ${config.MAX_FILES_PER_STUDENT} files exceeded.`
+
+          // Fixes race condition where concurrent uploads bypass allow_resubmit = false
+          if (currentCount > 0 && !freshBatch.allow_resubmit) {
+            const e = new Error(
+              'Resubmission is disabled for this batch. Your earlier submission is already locked.'
             );
+            e.statusCode = 403;
+            throw e;
           }
+
+          if (currentCount + files.length > config.MAX_FILES_PER_STUDENT) {
+            const e = new Error(`Maximum of ${config.MAX_FILES_PER_STUDENT} files exceeded.`);
+            e.statusCode = 400;
+            throw e;
+          }
+
+          const safeDate = sanitizeFolderName(freshBatch.exam_date, 'unknown_date');
+          const relativePrefix = path.posix.join(safeDate, `batch_${freshBatch.id}`);
+          freshBatchId = freshBatch.id;
 
           const created = [];
           for (const f of files) {
@@ -302,7 +352,7 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
             const info = insertStmt.run(
               freshBatch.id,
               req.student.reg_number,
-              req.session.assigned_question_id,
+              freshSession.assigned_question_id,
               safeOrig,
               relStored,
               f.mimetype || 'application/octet-stream',
@@ -313,7 +363,7 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
               id: info.lastInsertRowid,
               batch_id: freshBatch.id,
               reg_number: req.student.reg_number,
-              question_id: req.session.assigned_question_id,
+              question_id: freshSession.assigned_question_id,
               original_name: safeOrig,
               mime_type: f.mimetype || 'application/octet-stream',
               size_bytes: f.size,
@@ -325,7 +375,7 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
         insertedRows = tx.immediate();
       } catch (err) {
         for (const f of files) safeUnlink(f.path);
-        return res.status(400).json({ error: err.message });
+        return res.status(err.statusCode || 400).json({ error: err.message });
       }
 
       const allSubmissions = db
@@ -335,9 +385,9 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
            WHERE batch_id = ? AND reg_number = ?
            ORDER BY submitted_at ASC, id ASC`
         )
-        .all(freshBatch.id, req.student.reg_number);
+        .all(freshBatchId, req.student.reg_number);
 
-      socketApi?.emitMonitorUpdate(freshBatch.id, {
+      socketApi?.emitMonitorUpdate(freshBatchId, {
         type: 'submission_uploaded',
         regNumber: req.student.reg_number,
         fileCount: allSubmissions.length,
@@ -354,7 +404,7 @@ function createStudentRouter(db, config, authMiddleware, socketApi) {
   // ---- Delete Own Submission (Only if allow_resubmit & before end_time) ----
   router.delete('/student/submissions/:id', authMiddleware.requireStudent, (req, res) => {
     const subId = Number(req.params.id);
-    if (!Number.isInteger(subId)) {
+    if (!Number.isInteger(subId) || subId <= 0) {
       return res.status(400).json({ error: 'Invalid submission ID.' });
     }
 

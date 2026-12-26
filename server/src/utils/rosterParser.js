@@ -1,4 +1,6 @@
-const XLSX = require('xlsx');
+const fs = require('fs');
+const path = require('path');
+const ExcelJS = require('exceljs');
 const { buildRegPrefixRegex, normalizeRegNumber } = require('./batchLogic');
 
 const HEADER_ALIASES = {
@@ -20,8 +22,11 @@ const HEADER_ALIASES = {
   ],
 };
 
+const MAX_ROSTER_ROWS = 10_000;
+
 function normalizeHeader(raw) {
   return String(raw || '')
+    .replace(/^\uFEFF/, '')
     .trim()
     .toLowerCase()
     .replace(/[\s_-]+/g, ' ');
@@ -29,30 +34,135 @@ function normalizeHeader(raw) {
 
 function detectColumnMap(headers) {
   const map = {};
-  for (const h of headers) {
+  headers.forEach((h, idx) => {
     const norm = normalizeHeader(h);
     for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
-      if (!map[field] && aliases.includes(norm)) {
-        map[field] = h;
+      if (map[field] === undefined && aliases.includes(norm)) {
+        map[field] = { header: h, index: idx };
       }
     }
-  }
+  });
   return map;
 }
 
 /**
- * Parse an uploaded .xlsx, .xls, or .csv roster file and upsert valid rows into SQLite.
+ * Pure RFC-4180 CSV parser keeping cells as literal strings (never executes/drops leading '=' formulas).
  */
-function parseAndImportRoster(db, filePath, regPrefix) {
-  const workbook = XLSX.readFile(filePath, { raw: false, defval: '' });
-  const sheetName = workbook.SheetNames[0];
-  if (!sheetName) {
-    throw new Error('The uploaded spreadsheet contains no worksheets.');
+function parseCsvText(csvText) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  const text = csvText.replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+      if (rows.length > MAX_ROSTER_ROWS + 1) {
+        throw new Error(`Roster file exceeds the maximum limit of ${MAX_ROSTER_ROWS} rows.`);
+      }
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+      if (rows.length > MAX_ROSTER_ROWS + 1) {
+        throw new Error(`Roster file exceeds the maximum limit of ${MAX_ROSTER_ROWS} rows.`);
+      }
+    } else {
+      field += ch;
+    }
   }
 
-  const sheet = workbook.Sheets[sheetName];
-  const rows = XLSX.utils.sheet_to_json(sheet, { defval: '', raw: false });
-  if (!rows || rows.length === 0) {
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function cellToString(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'object') {
+    if (val.text !== undefined) return String(val.text);
+    if (Array.isArray(val.richText)) return val.richText.map((r) => r.text || '').join('');
+    if (val.result !== undefined && val.result !== null) return String(val.result);
+    if (val.formula !== undefined) return String(val.formula);
+    return '';
+  }
+  return String(val);
+}
+
+async function readSpreadsheetRows(filePath, originalExt) {
+  const ext = originalExt || path.extname(filePath).toLowerCase();
+  if (ext === '.csv') {
+    const content = fs.readFileSync(filePath, 'utf8');
+    return parseCsvText(content);
+  }
+
+  if (ext === '.xlsx') {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(filePath);
+    const sheet = workbook.worksheets[0];
+    if (!sheet) {
+      throw new Error('The uploaded workbook contains no worksheets.');
+    }
+    if (sheet.rowCount > MAX_ROSTER_ROWS + 1) {
+      throw new Error(`Roster file exceeds the maximum limit of ${MAX_ROSTER_ROWS} rows.`);
+    }
+    const rows = [];
+    sheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
+      if (rowNumber > MAX_ROSTER_ROWS + 1) return;
+      const arr = [];
+      const maxCol = Math.max(row.cellCount, 1);
+      for (let c = 1; c <= maxCol; c += 1) {
+        arr.push(cellToString(row.getCell(c).value));
+      }
+      rows.push(arr);
+    });
+    return rows;
+  }
+
+  throw new Error('Only .xlsx and .csv roster files are supported.');
+}
+
+/**
+ * Parse an uploaded .xlsx or .csv roster file using exceljs / RFC-4180 CSV parser
+ * and upsert valid rows into SQLite inside an atomic IMMEDIATE transaction.
+ */
+async function parseAndImportRoster(db, filePath, regPrefix, originalExt = '') {
+  const allRows = await readSpreadsheetRows(filePath, originalExt);
+  // Find first non-empty row as header
+  let headerRowIdx = -1;
+  for (let i = 0; i < allRows.length; i += 1) {
+    if (allRows[i].some((c) => String(c ?? '').trim() !== '')) {
+      headerRowIdx = i;
+      break;
+    }
+  }
+
+  if (headerRowIdx === -1) {
     return {
       totalRows: 0,
       added: 0,
@@ -62,7 +172,7 @@ function parseAndImportRoster(db, filePath, regPrefix) {
     };
   }
 
-  const headers = Object.keys(rows[0]);
+  const headers = allRows[headerRowIdx].map((h) => String(h ?? '').trim());
   const colMap = detectColumnMap(headers);
 
   if (!colMap.reg_number) {
@@ -79,8 +189,10 @@ function parseAndImportRoster(db, filePath, regPrefix) {
   const regex = buildRegPrefixRegex(regPrefix);
   const cleanPrefix = String(regPrefix || '2609').trim().toUpperCase();
 
+  const dataRows = allRows.slice(headerRowIdx + 1);
   let added = 0;
   let updated = 0;
+  let totalNonEmpty = 0;
   const skipped = [];
 
   const selectStmt = db.prepare('SELECT id FROM students WHERE reg_number = ?');
@@ -96,17 +208,17 @@ function parseAndImportRoster(db, filePath, regPrefix) {
 
   const importTx = db.transaction(() => {
     const now = new Date().toISOString();
-    rows.forEach((rawRow, idx) => {
-      const excelRowNum = idx + 2; // Row 1 is header
-      const regRaw = String(rawRow[colMap.reg_number] ?? '').trim();
-      const nameRaw = String(rawRow[colMap.full_name] ?? '').trim();
-      const rollRaw = colMap.roll_no ? String(rawRow[colMap.roll_no] ?? '').trim() : '';
-      const sectionRaw = colMap.section ? String(rawRow[colMap.section] ?? '').trim() : '';
+    dataRows.forEach((rawRow, idx) => {
+      const excelRowNum = headerRowIdx + idx + 2;
+      const regRaw = String(rawRow[colMap.reg_number.index] ?? '').trim();
+      const nameRaw = String(rawRow[colMap.full_name.index] ?? '').trim();
+      const rollRaw = colMap.roll_no ? String(rawRow[colMap.roll_no.index] ?? '').trim() : '';
+      const sectionRaw = colMap.section ? String(rawRow[colMap.section.index] ?? '').trim() : '';
 
-      // Skip completely empty rows silently? Report clearly if partially populated.
       if (!regRaw && !nameRaw && !rollRaw && !sectionRaw) {
         return;
       }
+      totalNonEmpty += 1;
 
       const regNumber = normalizeRegNumber(regRaw);
       if (!regNumber) {
@@ -136,6 +248,15 @@ function parseAndImportRoster(db, filePath, regPrefix) {
         return;
       }
 
+      if (nameRaw.length > 150 || rollRaw.length > 40 || sectionRaw.length > 40) {
+        skipped.push({
+          row: excelRowNum,
+          reg_number: regNumber,
+          reason: 'Field exceeds maximum length (name <= 150, roll/section <= 40)',
+        });
+        return;
+      }
+
       const existing = selectStmt.get(regNumber);
       if (existing) {
         updateStmt.run(rollRaw, nameRaw, sectionRaw, now, regNumber);
@@ -149,13 +270,18 @@ function parseAndImportRoster(db, filePath, regPrefix) {
 
   importTx.immediate();
 
+  const mappedColumns = {};
+  for (const [k, v] of Object.entries(colMap)) {
+    mappedColumns[k] = v.header;
+  }
+
   return {
-    totalRows: rows.length,
+    totalRows: totalNonEmpty,
     added,
     updated,
     skipped,
-    mappedColumns: colMap,
+    mappedColumns,
   };
 }
 
-module.exports = { parseAndImportRoster, detectColumnMap };
+module.exports = { parseAndImportRoster, detectColumnMap, parseCsvText };

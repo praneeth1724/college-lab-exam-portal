@@ -3,9 +3,11 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const multer = require('multer');
+const bcrypt = require('bcryptjs');
 const archiver = require('archiver');
 const { ensureDir } = require('../config');
-const { getLanAddresses } = require('../utils/network');
+const { logAuditEvent } = require('../db');
+const { getClientIp, getLanAddresses } = require('../utils/network');
 const {
   buildRegPrefixRegex,
   normalizeRegNumber,
@@ -20,12 +22,32 @@ const {
   sanitizeFolderName,
   resolveSafePath,
   safeUnlink,
+  verifyMediaMagicBytes,
   getPreviewKind,
   inferInlineMime,
   csvEscape,
   streamWithRange,
   readTextPreview,
 } = require('../utils/files');
+
+const PREVIEW_SANDBOX_CSP =
+  "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'";
+
+function createZipArchive(options = { zlib: { level: 1 } }) {
+  if (typeof archiver === 'function') return archiver('zip', options);
+  return new archiver.ZipArchive(options);
+}
+
+function parseMaxUploadMb(rawValue, fallback = 250) {
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    return { value: fallback };
+  }
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || num < 1 || num > 2048) {
+    return { error: 'Max upload size must be a number between 1 and 2048 MB.' };
+  }
+  return { value: Math.floor(num) };
+}
 
 function buildBatchMonitorRows(db, batch) {
   const sessions = db
@@ -84,9 +106,9 @@ function buildBatchMonitorRows(db, batch) {
     rows.push({
       session_id: sess.id,
       reg_number: sess.reg_number,
-      roll_no: st?.roll_no || '',
-      full_name: st?.full_name || '',
-      section: st?.section || '',
+      roll_no: st?.roll_no || sess.roll_no_snapshot || '',
+      full_name: st?.full_name || sess.student_name_snapshot || '',
+      section: st?.section || sess.section_snapshot || '',
       bound_ip: sess.bound_ip || '',
       assigned_question_id: sess.assigned_question_id,
       assigned_question_title: sess.question_title || '',
@@ -276,16 +298,19 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '');
-    const defaultMaxUploadMb = Math.min(
-      2048,
-      Math.max(1, Number(req.body?.default_max_upload_mb) || 250)
-    );
+    const parsedMax = parseMaxUploadMb(req.body?.default_max_upload_mb, 250);
 
     if (!collegeName || !departmentName) {
       return res.status(400).json({ error: 'College Name and Department Name are required.' });
     }
-    if (!defaultRegPrefix || defaultRegPrefix.length < 2) {
-      return res.status(400).json({ error: 'Default Registration Prefix must be at least 2 characters.' });
+    if (collegeName.length > 200 || departmentName.length > 200) {
+      return res.status(400).json({ error: 'College Name and Department Name must be under 200 characters.' });
+    }
+    if (!defaultRegPrefix || defaultRegPrefix.length < 2 || defaultRegPrefix.length > 10) {
+      return res.status(400).json({ error: 'Default Registration Prefix must be 2–10 alphanumeric characters.' });
+    }
+    if (parsedMax.error) {
+      return res.status(400).json({ error: parsedMax.error });
     }
 
     const now = new Date().toISOString();
@@ -293,7 +318,16 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       `UPDATE institution_settings
        SET college_name = ?, department_name = ?, default_reg_prefix = ?, default_max_upload_mb = ?, updated_at = ?
        WHERE id = 1`
-    ).run(collegeName, departmentName, defaultRegPrefix, defaultMaxUploadMb, now);
+    ).run(collegeName, departmentName, defaultRegPrefix, parsedMax.value, now);
+
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: 'SETTINGS_UPDATED',
+      targetType: 'settings',
+      targetId: '1',
+      details: `Prefix=${defaultRegPrefix}, MaxUpload=${parsedMax.value}MB`,
+      ip: getClientIp(req),
+    });
 
     const updated = db.prepare('SELECT * FROM institution_settings WHERE id = 1').get();
     return res.json({ settings: updated });
@@ -332,20 +366,25 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     limits: { fileSize: config.MAX_ROSTER_UPLOAD_MB * 1024 * 1024 },
     fileFilter: (req, file, cb) => {
       const ext = sanitizeExtension(file.originalname);
-      if (!['.csv', '.xlsx', '.xls'].includes(ext)) {
-        return cb(new Error('Only .xlsx, .xls, and .csv roster files are supported.'));
+      if (!['.csv', '.xlsx'].includes(ext)) {
+        return cb(
+          new Error('Only .xlsx and .csv roster files are supported. Save legacy .xls files as .xlsx or .csv first.')
+        );
       }
       cb(null, true);
     },
   });
 
   router.post('/admin/students/import', (req, res) => {
-    rosterUpload.single('file')(req, res, (err) => {
+    rosterUpload.single('file')(req, res, async (err) => {
       if (err) {
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(413).json({ error: `Roster file exceeds ${config.MAX_ROSTER_UPLOAD_MB} MB limit.` });
+        }
         return res.status(400).json({ error: err.message || 'Roster upload failed.' });
       }
       if (!req.file) {
-        return res.status(400).json({ error: 'Please select a .xlsx, .xls, or .csv file to upload.' });
+        return res.status(400).json({ error: 'Please select a .xlsx or .csv file to upload.' });
       }
 
       try {
@@ -354,9 +393,24 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
           .get();
         const regPrefix = String(req.body?.reg_prefix || settings?.default_reg_prefix || '2609')
           .trim()
-          .toUpperCase();
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, '');
 
-        const report = parseAndImportRoster(db, req.file.path, regPrefix);
+        if (!regPrefix || regPrefix.length < 2) {
+          return res.status(400).json({ error: 'Invalid registration prefix.' });
+        }
+
+        const ext = sanitizeExtension(req.file.originalname);
+        const report = await parseAndImportRoster(db, req.file.path, regPrefix, ext);
+
+        logAuditEvent(db, {
+          admin: req.admin,
+          action: 'ROSTER_IMPORTED',
+          targetType: 'students',
+          details: `Added=${report.added}, Updated=${report.updated}, Skipped=${report.skipped.length}`,
+          ip: getClientIp(req),
+        });
+
         return res.json({
           ...report,
           reg_prefix: regPrefix,
@@ -432,6 +486,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     if (!fullName) {
       return res.status(400).json({ error: 'Student Name is required.' });
     }
+    if (fullName.length > 150 || rollNo.length > 40 || section.length > 40) {
+      return res.status(400).json({ error: 'Student field exceeds maximum length.' });
+    }
 
     const now = new Date().toISOString();
     const existing = db.prepare('SELECT id FROM students WHERE reg_number = ?').get(regNumber);
@@ -459,7 +516,12 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       return res.status(404).json({ error: 'Student not found.' });
     }
 
-    const regNumber = req.body?.reg_number
+    const settings = db
+      .prepare('SELECT default_reg_prefix FROM institution_settings WHERE id = 1')
+      .get();
+    const regPrefix = settings?.default_reg_prefix || '2609';
+
+    const regNumber = req.body?.reg_number !== undefined
       ? normalizeRegNumber(req.body.reg_number)
       : existing.reg_number;
     const fullName =
@@ -469,8 +531,16 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     const section =
       req.body?.section !== undefined ? String(req.body.section).trim() : existing.section;
 
+    if (!regNumber || !buildRegPrefixRegex(regPrefix).test(regNumber)) {
+      return res.status(400).json({
+        error: `Registration Number must start with "${regPrefix}" followed by 2–12 alphanumeric characters.`,
+      });
+    }
     if (!fullName) {
       return res.status(400).json({ error: 'Student Name is required.' });
+    }
+    if (fullName.length > 150 || rollNo.length > 40 || section.length > 40) {
+      return res.status(400).json({ error: 'Student field exceeds maximum length.' });
     }
 
     const conflict = db
@@ -505,6 +575,13 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       return res.status(400).json({ error: 'Confirmation flag is required to clear the roster.' });
     }
     const info = db.prepare('DELETE FROM students').run();
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: 'ROSTER_CLEARED',
+      targetType: 'students',
+      details: `Deleted ${info.changes} roster entries (historical session snapshots preserved)`,
+      ip: getClientIp(req),
+    });
     return res.json({ ok: true, deleted: info.changes });
   });
 
@@ -536,7 +613,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     };
   }
 
-  function validateBatchPayload(body, existing = null) {
+  async function validateBatchPayload(body, existing = null) {
     const settings = db.prepare('SELECT * FROM institution_settings WHERE id = 1').get();
     const exam_date = String(body?.exam_date ?? existing?.exam_date ?? '').trim();
     const batch_name = String(body?.batch_name ?? existing?.batch_name ?? '').trim();
@@ -553,7 +630,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         ? body.require_roster
           ? 1
           : 0
-        : existing?.require_roster ?? 0;
+        : existing?.require_roster ?? 1;
     const section_filter = String(body?.section_filter ?? existing?.section_filter ?? '').trim();
     const reg_range_start = normalizeRegNumber(
       body?.reg_range_start ?? existing?.reg_range_start ?? ''
@@ -564,9 +641,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     const question_tag = String(body?.question_tag ?? existing?.question_tag ?? 'ALL').trim() || 'ALL';
     const start_time_raw = body?.start_time ?? existing?.start_time;
     const end_time_raw = body?.end_time ?? existing?.end_time;
-    const max_upload_mb = Math.min(
-      2048,
-      Math.max(1, Number(body?.max_upload_mb ?? existing?.max_upload_mb ?? settings?.default_max_upload_mb ?? 250))
+    const parsedMax = parseMaxUploadMb(
+      body?.max_upload_mb,
+      existing?.max_upload_mb ?? settings?.default_max_upload_mb ?? 250
     );
     const allow_resubmit =
       body?.allow_resubmit !== undefined
@@ -582,8 +659,14 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     if (!batch_name || !exam_title) {
       return { error: 'Batch Name and Exam Title are required.' };
     }
-    if (!reg_prefix || reg_prefix.length < 2) {
-      return { error: 'Registration Prefix must be at least 2 alphanumeric characters.' };
+    if (batch_name.length > 200 || exam_title.length > 200 || subject_code.length > 40 || section_filter.length > 40 || question_tag.length > 60) {
+      return { error: 'One or more batch fields exceed the maximum allowed length.' };
+    }
+    if (!reg_prefix || reg_prefix.length < 2 || reg_prefix.length > 10) {
+      return { error: 'Registration Prefix must be 2–10 alphanumeric characters.' };
+    }
+    if (parsedMax.error) {
+      return { error: parsedMax.error };
     }
     const startMs = Date.parse(start_time_raw);
     const endMs = Date.parse(end_time_raw);
@@ -595,6 +678,21 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     }
     if (!['scheduled', 'active', 'paused', 'ended'].includes(status)) {
       return { error: 'Invalid batch status.' };
+    }
+
+    // Optional per-batch Access PIN (omitting keeps existing; empty string clears; non-empty hashes)
+    let access_pin_hash = existing?.access_pin_hash || '';
+    if (body?.clear_pin === true) {
+      access_pin_hash = '';
+    } else if (body?.access_pin !== undefined) {
+      const pinStr = String(body.access_pin).trim();
+      if (pinStr === '') {
+        if (!existing) access_pin_hash = '';
+      } else if (pinStr.length < 4 || pinStr.length > 16) {
+        return { error: 'Optional Access PIN must be between 4 and 16 characters.' };
+      } else {
+        access_pin_hash = await bcrypt.hash(pinStr, 10);
+      }
     }
 
     return {
@@ -611,8 +709,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         question_tag,
         start_time: new Date(startMs).toISOString(),
         end_time: new Date(endMs).toISOString(),
-        max_upload_mb,
+        max_upload_mb: parsedMax.value,
         allow_resubmit,
+        access_pin_hash,
         status,
       },
     };
@@ -628,8 +727,8 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     return res.json({ batches, serverTime: new Date(nowMs).toISOString(), epochMs: nowMs });
   });
 
-  router.post('/admin/batches', (req, res) => {
-    const { data, error } = validateBatchPayload(req.body);
+  router.post('/admin/batches', async (req, res) => {
+    const { data, error } = await validateBatchPayload(req.body);
     if (error) return res.status(400).json({ error });
 
     const now = new Date().toISOString();
@@ -639,8 +738,8 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
           exam_date, batch_name, exam_title, subject_code, reg_prefix,
           require_roster, section_filter, reg_range_start, reg_range_end,
           question_tag, start_time, end_time, max_upload_mb, allow_resubmit,
-          status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          access_pin_hash, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         data.exam_date,
@@ -657,22 +756,31 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         data.end_time,
         data.max_upload_mb,
         data.allow_resubmit,
+        data.access_pin_hash,
         data.status,
         now
       );
 
     const created = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(info.lastInsertRowid);
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: 'BATCH_CREATED',
+      targetType: 'batch',
+      targetId: created.id,
+      details: `${created.exam_date} ${created.batch_name} (roster=${created.require_roster}, pin=${Boolean(created.access_pin_hash)})`,
+      ip: getClientIp(req),
+    });
     const enriched = enrichBatch(created);
     socketApi?.emitBatchUpdated(serializeBatchPublic(created));
     return res.status(201).json({ batch: enriched });
   });
 
-  router.put('/admin/batches/:id', (req, res) => {
+  router.put('/admin/batches/:id', async (req, res) => {
     const id = Number(req.params.id);
     const existing = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'Batch not found.' });
 
-    const { data, error } = validateBatchPayload(req.body, existing);
+    const { data, error } = await validateBatchPayload(req.body, existing);
     if (error) return res.status(400).json({ error });
 
     db.prepare(
@@ -680,7 +788,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
        SET exam_date = ?, batch_name = ?, exam_title = ?, subject_code = ?, reg_prefix = ?,
            require_roster = ?, section_filter = ?, reg_range_start = ?, reg_range_end = ?,
            question_tag = ?, start_time = ?, end_time = ?, max_upload_mb = ?,
-           allow_resubmit = ?, status = ?
+           allow_resubmit = ?, access_pin_hash = ?, status = ?
        WHERE id = ?`
     ).run(
       data.exam_date,
@@ -697,6 +805,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       data.end_time,
       data.max_upload_mb,
       data.allow_resubmit,
+      data.access_pin_hash,
       data.status,
       id
     );
@@ -712,11 +821,24 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     if (!src) return res.status(404).json({ error: 'Batch not found.' });
 
     const durationMs = Math.max(15 * 60 * 1000, Date.parse(src.end_time) - Date.parse(src.start_time));
-    const newStartMs = req.body?.start_time
+    const newStartMs = req.body?.start_time !== undefined
       ? Date.parse(req.body.start_time)
       : Date.parse(src.end_time) + 30 * 60 * 1000;
-    const newEndMs = req.body?.end_time ? Date.parse(req.body.end_time) : newStartMs + durationMs;
-    const newName = String(req.body?.batch_name || `${src.batch_name} (Copy)`).trim();
+    const newEndMs = req.body?.end_time !== undefined
+      ? Date.parse(req.body.end_time)
+      : newStartMs + durationMs;
+    const newDate = String(req.body?.exam_date || src.exam_date).trim();
+    const newName = String(req.body?.batch_name || `${src.batch_name} (Copy)`).trim().slice(0, 200);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(newDate)) {
+      return res.status(400).json({ error: 'Exam Date must be formatted as YYYY-MM-DD.' });
+    }
+    if (isNaN(newStartMs) || isNaN(newEndMs)) {
+      return res.status(400).json({ error: 'Invalid start_time or end_time value for cloned batch.' });
+    }
+    if (newEndMs <= newStartMs) {
+      return res.status(400).json({ error: 'Cloned batch end_time must be after start_time.' });
+    }
 
     const now = new Date().toISOString();
     const info = db
@@ -725,11 +847,11 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
           exam_date, batch_name, exam_title, subject_code, reg_prefix,
           require_roster, section_filter, reg_range_start, reg_range_end,
           question_tag, start_time, end_time, max_upload_mb, allow_resubmit,
-          status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)`
+          access_pin_hash, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)`
       )
       .run(
-        req.body?.exam_date || src.exam_date,
+        newDate,
         newName,
         src.exam_title,
         src.subject_code,
@@ -743,6 +865,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         new Date(newEndMs).toISOString(),
         src.max_upload_mb,
         src.allow_resubmit,
+        src.access_pin_hash || '',
         now
       );
 
@@ -761,6 +884,14 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
 
     db.prepare('UPDATE exam_batches SET status = ? WHERE id = ?').run(status, id);
     const updated = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(id);
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: 'BATCH_STATUS_CHANGED',
+      targetType: 'batch',
+      targetId: id,
+      details: `${batch.batch_name}: ${batch.status} -> ${status}`,
+      ip: getClientIp(req),
+    });
     socketApi?.emitBatchUpdated(serializeBatchPublic(updated));
     return res.json({ batch: enrichBatch(updated) });
   });
@@ -770,6 +901,14 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     const minutes = Math.min(180, Math.max(1, Number(req.body?.minutes) || 10));
     const batch = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(id);
     if (!batch) return res.status(404).json({ error: 'Batch not found.' });
+
+    // Require explicit reopen confirmation when extending a manually ended batch
+    if (batch.status === 'ended' && req.body?.reopen !== true) {
+      return res.status(409).json({
+        error: 'This batch has already ended. Confirm reopen to extend its deadline.',
+        code: 'BATCH_ENDED_REOPEN_REQUIRED',
+      });
+    }
 
     const nowMs = Date.now();
     const baseEndMs = Math.max(Date.parse(batch.end_time), nowMs);
@@ -782,6 +921,14 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       id
     );
     const updated = db.prepare('SELECT * FROM exam_batches WHERE id = ?').get(id);
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: batch.status === 'ended' ? 'BATCH_REOPENED_EXTENDED' : 'BATCH_EXTENDED',
+      targetType: 'batch',
+      targetId: id,
+      details: `${batch.batch_name} extended by +${minutes}m`,
+      ip: getClientIp(req),
+    });
     socketApi?.emitBatchUpdated(serializeBatchPublic(updated));
     return res.json({ batch: enrichBatch(updated) });
   });
@@ -811,6 +958,14 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         // ignore
       }
     }
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: 'BATCH_DELETED',
+      targetType: 'batch',
+      targetId: id,
+      details: `Deleted ${batch.batch_name} (${batch.exam_date}, ${subCount} submissions)`,
+      ip: getClientIp(req),
+    });
     return res.json({ ok: true });
   });
 
@@ -839,9 +994,19 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     const session = db.prepare('SELECT * FROM student_sessions WHERE id = ?').get(sessionId);
     if (!session) return res.status(404).json({ error: 'Student session not found.' });
 
+    // Clear bound_ip AND increment token_version to revoke old terminal JWT immediately
     db.prepare(
-      'UPDATE student_sessions SET bound_ip = NULL, is_online = 0, last_seen_at = ? WHERE id = ?'
+      'UPDATE student_sessions SET bound_ip = NULL, is_online = 0, token_version = token_version + 1, last_seen_at = ? WHERE id = ?'
     ).run(new Date().toISOString(), sessionId);
+
+    logAuditEvent(db, {
+      admin: req.admin,
+      action: 'SESSION_UNLOCKED',
+      targetType: 'session',
+      targetId: sessionId,
+      details: `Unlocked ${session.reg_number} (was ${session.bound_ip || 'none'}) in batch ${session.batch_id}`,
+      ip: getClientIp(req),
+    });
 
     socketApi?.emitSessionUnlocked(session.id, session.batch_id, session.reg_number);
     return res.json({
@@ -913,6 +1078,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     if (!title || !bodyText) {
       return res.status(400).json({ error: 'Question Title and Statement are required.' });
     }
+    if (title.length > 250 || bodyText.length > 100_000 || categoryTag.length > 60) {
+      return res.status(400).json({ error: 'Question field exceeds maximum allowed length.' });
+    }
 
     const info = db
       .prepare(
@@ -942,6 +1110,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
 
     if (!title || !bodyText) {
       return res.status(400).json({ error: 'Question Title and Statement are required.' });
+    }
+    if (title.length > 250 || bodyText.length > 100_000 || categoryTag.length > 60) {
+      return res.status(400).json({ error: 'Question field exceeds maximum allowed length.' });
     }
 
     db.prepare(
@@ -1008,12 +1179,26 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         if (Array.isArray(req.files)) {
           for (const f of req.files) safeUnlink(f.path);
         }
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(413).json({ error: 'Media attachment exceeds the 500 MB limit.' });
+        }
         return res.status(400).json({ error: err.message || 'Media upload failed.' });
       }
 
       const files = req.files || [];
       if (files.length === 0) {
         return res.status(400).json({ error: 'Please select at least one image or video file.' });
+      }
+
+      // Defense-in-depth magic-byte verification
+      for (const f of files) {
+        const ext = sanitizeExtension(f.originalname);
+        if (!verifyMediaMagicBytes(f.path, ext)) {
+          for (const all of files) safeUnlink(all.path);
+          return res.status(400).json({
+            error: `File "${sanitizeOriginalFilename(f.originalname)}" does not match a valid ${ext} media signature.`,
+          });
+        }
       }
 
       const insertMedia = db.prepare(
@@ -1129,9 +1314,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
-    const archive = archiver('zip', { zlib: { level: 1 } });
+    const archive = createZipArchive({ zlib: { level: 1 } });
     archive.on('error', (err) => {
-      if (!res.headersSent) res.status(500).json({ error: err.message });
+      if (!res.headersSent) res.status(500).json({ error: 'Archive generation failed.' });
       else res.end();
     });
     res.on('close', () => {
@@ -1190,9 +1375,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
     res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
-    const archive = archiver('zip', { zlib: { level: 1 } });
-    archive.on('error', (err) => {
-      if (!res.headersSent) res.status(500).json({ error: err.message });
+    const archive = createZipArchive({ zlib: { level: 1 } });
+    archive.on('error', () => {
+      if (!res.headersSent) res.status(500).json({ error: 'Archive generation failed.' });
       else res.end();
     });
     res.on('close', () => {
@@ -1210,7 +1395,6 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       const { rows } = buildBatchMonitorRows(db, batch);
       const batchCsv = buildBatchCsv(rows, false);
 
-      // Unique sanitized folder per batch on that day
       let folderName = sanitizeFolderName(batch.batch_name, `Batch_${batch.id}`);
       if (usedBatchFolders.has(folderName.toLowerCase())) {
         let suffix = 2;
@@ -1314,9 +1498,9 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       batch: serializeBatchPublic(batch, Date.now()),
       student: {
         reg_number: regNumber,
-        full_name: rosterStudent?.full_name || '',
-        roll_no: rosterStudent?.roll_no || '',
-        section: rosterStudent?.section || '',
+        full_name: rosterStudent?.full_name || session?.student_name_snapshot || '',
+        roll_no: rosterStudent?.roll_no || session?.roll_no_snapshot || '',
+        section: rosterStudent?.section || session?.section_snapshot || '',
         bound_ip: session?.bound_ip || '',
         login_at: session?.login_at || null,
         is_online: Boolean(session?.is_online),
@@ -1367,6 +1551,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
         const preview = readTextPreview(absPath, config.MAX_TEXT_PREVIEW_BYTES);
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', PREVIEW_SANDBOX_CSP);
         res.setHeader('X-Preview-Truncated', String(preview.truncated));
         res.setHeader('X-Preview-Total-Bytes', String(preview.totalBytes));
         return res.send(preview.text);
@@ -1380,6 +1565,7 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       return streamWithRange(req, res, absPath, mime, sub.original_name, {
         disposition: 'inline',
         forceNoSniff: true,
+        cspHeader: PREVIEW_SANDBOX_CSP,
       });
     }
 
@@ -1388,6 +1574,17 @@ function createAdminRouter(db, config, authMiddleware, socketApi) {
       preview_kind: 'binary',
       download_url: `/api/admin/submissions/${sub.id}/download`,
     });
+  });
+
+  // =========================================================================
+  // 7. Examiner Audit Logs
+  // =========================================================================
+  router.get('/admin/audit-logs', (req, res) => {
+    const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 50));
+    const logs = db
+      .prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?')
+      .all(limit);
+    return res.json({ logs });
   });
 
   return router;

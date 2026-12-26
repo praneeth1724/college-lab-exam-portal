@@ -27,6 +27,7 @@ export default function StudentLoginPage() {
   const navigate = useNavigate();
 
   const [regNumber, setRegNumber] = useState('');
+  const [accessPin, setAccessPin] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -43,14 +44,21 @@ export default function StudentLoginPage() {
       setError('Please enter your Registration Number.');
       return;
     }
+    if (activeBatch?.requires_pin && !accessPin.trim()) {
+      setError('Please enter the Examination Access PIN announced by the Examiner.');
+      return;
+    }
 
     setSubmitting(true);
     try {
-      const res = await api.post('/student/login', {
+      const payload = {
         regNumber: trimmed,
         password: trimmed,
-        batchId: activeBatch?.id,
-      });
+      };
+      if (activeBatch?.requires_pin) {
+        payload.accessPin = accessPin.trim();
+      }
+      const res = await api.post('/student/login', payload);
       if (res.data?.epochMs) applyServerEpoch(res.data.epochMs);
       setStudent(res.data.student);
       setStudentBatch(res.data.batch);
@@ -200,6 +208,24 @@ export default function StudentLoginPage() {
                     disabled={submitting}
                   />
                 </div>
+
+                {activeBatch?.requires_pin && (
+                  <div>
+                    <label htmlFor="accessPinInput" className="form-label">
+                      Examination Access PIN
+                    </label>
+                    <input
+                      id="accessPinInput"
+                      type="password"
+                      value={accessPin}
+                      onChange={(e) => setAccessPin(e.target.value)}
+                      placeholder="Enter batch PIN from Examiner"
+                      autoComplete="off"
+                      className="form-input font-mono text-base tracking-widest py-2.5"
+                      disabled={submitting}
+                    />
+                  </div>
+                )}
 
                 <button
                   type="submit"

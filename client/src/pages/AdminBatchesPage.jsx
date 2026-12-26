@@ -39,7 +39,7 @@ function makeDefaultForm(institution) {
     exam_title: 'Computer Science Lab Examination',
     subject_code: 'CS301L',
     reg_prefix: institution?.default_reg_prefix || '2609',
-    require_roster: false,
+    require_roster: true,
     section_filter: '',
     reg_range_start: '',
     reg_range_end: '',
@@ -48,6 +48,8 @@ function makeDefaultForm(institution) {
     end_time: toLocalDateTimeInput(end.toISOString()),
     max_upload_mb: institution?.default_max_upload_mb || 250,
     allow_resubmit: true,
+    access_pin: '',
+    clear_pin: false,
     status: 'scheduled',
   };
 }
@@ -67,6 +69,9 @@ export default function AdminBatchesPage() {
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [forceEndTarget, setForceEndTarget] = useState(null);
+  const [reopenTarget, setReopenTarget] = useState(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -124,6 +129,8 @@ export default function AdminBatchesPage() {
       end_time: toLocalDateTimeInput(batch.end_time),
       max_upload_mb: batch.max_upload_mb || 250,
       allow_resubmit: Boolean(batch.allow_resubmit),
+      access_pin: '',
+      clear_pin: false,
       status: batch.status,
     });
     setModalOpen(true);
@@ -137,8 +144,11 @@ export default function AdminBatchesPage() {
         ...form,
         start_time: new Date(form.start_time).toISOString(),
         end_time: new Date(form.end_time).toISOString(),
-        max_upload_mb: Number(form.max_upload_mb) || 250,
+        max_upload_mb: Number(form.max_upload_mb),
       };
+      if (!form.access_pin && !form.clear_pin) {
+        delete payload.access_pin;
+      }
       if (editingBatch) {
         await api.put(`/admin/batches/${editingBatch.id}`, payload);
         toast.success(`Updated "${form.batch_name}".`);
@@ -166,22 +176,34 @@ export default function AdminBatchesPage() {
   };
 
   const handleStatus = async (batch, status) => {
+    setActionBusy(true);
     try {
       await api.post(`/admin/batches/${batch.id}/status`, { status });
       toast.success(`${batch.batch_name} set to ${status}.`);
+      setForceEndTarget(null);
       await loadData();
     } catch (err) {
       toast.error(getApiError(err, 'Failed to update batch status.'));
+    } finally {
+      setActionBusy(false);
     }
   };
 
-  const handleExtend = async (batch, minutes = 10) => {
+  const handleExtend = async (batch, minutes = 10, reopen = false) => {
+    setActionBusy(true);
     try {
-      await api.post(`/admin/batches/${batch.id}/extend`, { minutes });
+      await api.post(`/admin/batches/${batch.id}/extend`, { minutes, reopen });
       toast.success(`Extended ${batch.batch_name} by +${minutes} minutes.`);
+      setReopenTarget(null);
       await loadData();
     } catch (err) {
-      toast.error(getApiError(err, 'Failed to extend batch.'));
+      if (err?.response?.status === 409 && err?.response?.data?.code === 'BATCH_ENDED_REOPEN_REQUIRED') {
+        setReopenTarget(batch);
+      } else {
+        toast.error(getApiError(err, 'Failed to extend batch.'));
+      }
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -325,7 +347,7 @@ export default function AdminBatchesPage() {
                       {b.effective_status !== 'ended' && (
                         <button
                           type="button"
-                          onClick={() => handleStatus(b, 'ended')}
+                          onClick={() => setForceEndTarget(b)}
                           className="btn-secondary !py-1.5 !px-2.5 !text-xs text-crimsonErr border-red-200 hover:bg-red-50"
                           title="Force End Batch"
                         >
@@ -372,8 +394,23 @@ export default function AdminBatchesPage() {
         title={editingBatch ? `Edit ${editingBatch.batch_name}` : 'Schedule New Examination Batch'}
         subtitle="Times are entered in your local computer time and stored safely in UTC."
         maxWidth="max-w-3xl"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={saving}
+              onClick={() => setModalOpen(false)}
+            >
+              Cancel
+            </button>
+            <button type="submit" form="batch-form" className="btn-primary" disabled={saving}>
+              {saving ? 'Saving...' : editingBatch ? 'Save Changes' : 'Create Batch'}
+            </button>
+          </>
+        }
       >
-        <form onSubmit={handleSave} className="space-y-4">
+        <form id="batch-form" onSubmit={handleSave} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
             <div>
               <label className="form-label">Exam Date</label>
@@ -553,18 +590,36 @@ export default function AdminBatchesPage() {
             </label>
           </div>
 
-          <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-200">
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={saving}
-              onClick={() => setModalOpen(false)}
-            >
-              Cancel
-            </button>
-            <button type="submit" className="btn-primary" disabled={saving}>
-              {saving ? 'Saving...' : editingBatch ? 'Save Changes' : 'Create Batch'}
-            </button>
+          <div className="rounded-md border border-borderSubtle bg-white p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="form-label !mb-0">
+                Optional Access PIN (Prevents Pre-Exam Seat Squatters)
+              </label>
+              {editingBatch?.requires_pin && (
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-crimsonErr cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.clear_pin}
+                    onChange={(e) => setForm({ ...form, clear_pin: e.target.checked, access_pin: '' })}
+                    className="h-3.5 w-3.5 rounded"
+                  />
+                  Remove existing PIN
+                </label>
+              )}
+            </div>
+            <input
+              type="text"
+              maxLength={16}
+              disabled={form.clear_pin}
+              placeholder={
+                editingBatch?.requires_pin
+                  ? 'PIN is set — enter a new PIN to replace it (4–16 chars)'
+                  : 'Leave blank for no PIN, or set a 4–16 character lab PIN'
+              }
+              className="form-input font-mono"
+              value={form.access_pin}
+              onChange={(e) => setForm({ ...form, access_pin: e.target.value })}
+            />
           </div>
         </form>
       </Modal>
@@ -578,6 +633,27 @@ export default function AdminBatchesPage() {
         confirmLabel="Delete Batch"
         danger
         loading={deleting}
+      />
+
+      <ConfirmDialog
+        open={Boolean(forceEndTarget)}
+        onClose={() => setForceEndTarget(null)}
+        onConfirm={() => handleStatus(forceEndTarget, 'ended')}
+        title="Force End Examination Batch"
+        message={`Immediately end "${forceEndTarget?.batch_name}" and lock all student uploads?`}
+        confirmLabel="Force End Batch"
+        danger
+        loading={actionBusy}
+      />
+
+      <ConfirmDialog
+        open={Boolean(reopenTarget)}
+        onClose={() => setReopenTarget(null)}
+        onConfirm={() => handleExtend(reopenTarget, 10, true)}
+        title="Reopen Ended Batch (+10 Min)"
+        message={`"${reopenTarget?.batch_name}" is already ended. Reopen it and extend the upload deadline by +10 minutes from now?`}
+        confirmLabel="Reopen & Extend"
+        loading={actionBusy}
       />
     </AdminLayout>
   );

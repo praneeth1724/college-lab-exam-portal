@@ -15,10 +15,6 @@ function normalizeRegNumber(reg) {
 
 /**
  * Compute live effective batch status from stored manual status + server clock.
- * - 'ended': manually ended OR past end_time
- * - 'paused': manually paused (and not yet ended)
- * - 'active': manually active (and before end_time) OR scheduled within [start_time, end_time)
- * - 'waiting': scheduled before start_time
  */
 function computeEffectiveBatchStatus(batch, nowMs = Date.now()) {
   if (!batch) return 'ended';
@@ -51,6 +47,7 @@ function serializeBatchPublic(batch, nowMs = Date.now()) {
     end_time: batch.end_time,
     max_upload_mb: batch.max_upload_mb,
     allow_resubmit: Boolean(batch.allow_resubmit),
+    requires_pin: Boolean(batch.access_pin_hash),
     status: batch.status,
     effective_status: computeEffectiveBatchStatus(batch, nowMs),
     created_at: batch.created_at,
@@ -58,11 +55,29 @@ function serializeBatchPublic(batch, nowMs = Date.now()) {
 }
 
 /**
+ * Strict public metadata sent to unauthenticated login page (omits internal tags/ranges).
+ */
+function serializeBatchLoginView(batch, nowMs = Date.now()) {
+  if (!batch) return null;
+  return {
+    id: batch.id,
+    exam_date: batch.exam_date,
+    batch_name: batch.batch_name,
+    exam_title: batch.exam_title,
+    subject_code: batch.subject_code,
+    reg_prefix: batch.reg_prefix,
+    require_roster: Boolean(batch.require_roster),
+    requires_pin: Boolean(batch.access_pin_hash),
+    start_time: batch.start_time,
+    end_time: batch.end_time,
+    max_upload_mb: batch.max_upload_mb,
+    status: batch.status,
+    effective_status: computeEffectiveBatchStatus(batch, nowMs),
+  };
+}
+
+/**
  * Automatically resolve the single batch students should enter when visiting `/`.
- * Priority:
- *  1) Currently active batch (earliest start_time if multiple)
- *  2) Currently paused batch (earliest start_time)
- *  3) Next upcoming scheduled batch whose start_time is today (same local YYYY-MM-DD as now)
  */
 function resolveCurrentStudentBatch(db, nowMs = Date.now()) {
   const batches = db
@@ -76,7 +91,6 @@ function resolveCurrentStudentBatch(db, nowMs = Date.now()) {
   let active = null;
   let paused = null;
   let nextToday = null;
-  let nextAny = null;
 
   const nowDate = new Date(nowMs);
   const localToday = [
@@ -97,7 +111,6 @@ function resolveCurrentStudentBatch(db, nowMs = Date.now()) {
       if ((b.exam_date === localToday || b.exam_date === utcToday) && !nextToday) {
         nextToday = b;
       }
-      if (!nextAny) nextAny = b;
     }
   }
 
@@ -105,7 +118,9 @@ function resolveCurrentStudentBatch(db, nowMs = Date.now()) {
 }
 
 /**
- * Compare two registration numbers naturally (so 260909 < 2609100).
+ * Strict registration number range comparison.
+ * When start/end bounds are purely numeric, rejects mixed trailing alphanumeric suffixes
+ * (e.g., 2609001Z) and leading-zero length mismatches (e.g., 26090001).
  */
 function compareRegNumbers(a, b) {
   return String(a).localeCompare(String(b), 'en', { numeric: true, sensitivity: 'base' });
@@ -116,12 +131,24 @@ function matchesBatchRange(regNumber, batch) {
   const start = normalizeRegNumber(batch.reg_range_start);
   const end = normalizeRegNumber(batch.reg_range_end);
 
-  if (start && compareRegNumbers(norm, start) < 0) {
-    return false;
+  if (!start && !end) return true;
+
+  const numericMode =
+    (!start || /^\d+$/.test(start)) && (!end || /^\d+$/.test(end));
+
+  if (numericMode) {
+    if (!/^\d+$/.test(norm)) return false;
+    const expectedLen = (start && end && start.length === end.length) ? start.length : null;
+    if (expectedLen && norm.length !== expectedLen) return false;
+
+    const val = BigInt(norm);
+    if (start && val < BigInt(start)) return false;
+    if (end && val > BigInt(end)) return false;
+    return true;
   }
-  if (end && compareRegNumbers(norm, end) > 0) {
-    return false;
-  }
+
+  if (start && compareRegNumbers(norm, start) < 0) return false;
+  if (end && compareRegNumbers(norm, end) > 0) return false;
   return true;
 }
 
@@ -137,14 +164,9 @@ function matchesBatchRosterConstraints(student, regNumber, batch) {
     }
     return true;
   }
-  // Open prefix mode: still honor section_filter only if student is in roster?
-  // No, in Open Prefix Mode unregistered students can log in unless restricted by reg_range.
   return true;
 }
 
-/**
- * Get roster students eligible for a batch (used for KPI Expected count & Absent rows).
- */
 function getEligibleRosterStudents(db, batch) {
   const allStudents = db
     .prepare('SELECT * FROM students ORDER BY roll_no ASC, reg_number ASC')
@@ -159,11 +181,6 @@ function getEligibleRosterStudents(db, batch) {
   });
 }
 
-/**
- * Atomically assign a random active question matching batch.question_tag,
- * weighted toward the least-assigned questions in this batch.
- * Never overwrites an already-assigned question.
- */
 function assignQuestionAtomically(db, batch, regNumber) {
   const normReg = normalizeRegNumber(regNumber);
   const tag = String(batch.question_tag || 'ALL').trim();
@@ -244,6 +261,7 @@ module.exports = {
   normalizeRegNumber,
   computeEffectiveBatchStatus,
   serializeBatchPublic,
+  serializeBatchLoginView,
   resolveCurrentStudentBatch,
   compareRegNumbers,
   matchesBatchRange,

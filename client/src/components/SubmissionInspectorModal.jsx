@@ -134,7 +134,7 @@ export default function SubmissionInspectorModal({
       footer={
         <div className="flex w-full items-center justify-between gap-2">
           <div className="text-xs text-slate-500">
-            All previews are sandboxed as non-executable read-only content.
+            All previews are sandboxed as non-executable read-only content. Use Download for full native viewing.
           </div>
           <button type="button" className="btn-secondary" onClick={onClose}>
             Close

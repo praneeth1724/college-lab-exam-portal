@@ -8,7 +8,7 @@ const cookieParser = require('cookie-parser');
 
 const { createConfig } = require('./config');
 const { initDatabase } = require('./db');
-const { getLanAddresses } = require('./utils/network');
+const { getLanAddresses, isOriginAllowed } = require('./utils/network');
 const { createAuthMiddleware } = require('./middleware/auth');
 const { attachSocketServer } = require('./socket');
 const { createPublicRouter } = require('./routes/public');
@@ -29,7 +29,7 @@ function createApp(overrideEnv = {}) {
   app.set('trust proxy', config.TRUST_PROXY);
   app.disable('x-powered-by');
 
-  // Offline-first security headers (no external CDNs; allows blob/self PDF iframe previews & WS)
+  // Offline-first security headers including explicit frame-ancestors
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -43,6 +43,7 @@ function createApp(overrideEnv = {}) {
           fontSrc: ["'self'", 'data:'],
           connectSrc: ["'self'", 'ws:', 'wss:'],
           frameSrc: ["'self'", 'blob:'],
+          frameAncestors: ["'self'"],
           objectSrc: ["'none'"],
           baseUri: ["'self'"],
           formAction: ["'self'"],
@@ -53,16 +54,23 @@ function createApp(overrideEnv = {}) {
     })
   );
 
-  app.use(
-    cors({
-      origin: true,
+  // Strict same-origin CORS (rejects arbitrary cross-origin credentialed requests)
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    const allowed = isOriginAllowed(origin, req.headers.host, config.ALLOWED_ORIGINS);
+    if (!allowed) {
+      return next();
+    }
+    return cors({
+      origin: origin || false,
       credentials: true,
       exposedHeaders: ['Content-Disposition', 'X-Preview-Truncated', 'X-Preview-Total-Bytes'],
-    })
-  );
+    })(req, res, next);
+  });
+
   app.use(cookieParser());
-  app.use(express.json({ limit: '5mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+  app.use(express.json({ limit: '2mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
   // Mount API routes
   app.use('/api', createPublicRouter(db));
@@ -94,13 +102,18 @@ function createApp(overrideEnv = {}) {
     });
   }
 
-  // Global error handler
+  // Hardened global error handler (clean 4xx messages; generic 500 to prevent info leakage)
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
-    console.error('[Server Error]', err?.message || err);
-    return res.status(err.statusCode || 500).json({
-      error: err.message || 'Internal server error',
-    });
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+      return res.status(400).json({ error: 'Malformed JSON request body.' });
+    }
+    const status = Number(err?.statusCode || err?.status) || 500;
+    if (status >= 500) {
+      console.error('[Server Error]', err?.message || err);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+    return res.status(status).json({ error: err?.message || 'Request failed.' });
   });
 
   return { app, httpServer, db, config, socketApi };

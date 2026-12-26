@@ -63,7 +63,7 @@ export default function AdminLayout({
           <div className="text-sm font-bold leading-tight truncate">
             Examiner Console
           </div>
-          <div className="text-[11px] text-blue-200 truncate">
+          <div className="text-[11px] leading-tight text-blue-200 line-clamp-2">
             {institution?.college_name || 'Lab Exam Portal'}
           </div>
         </div>

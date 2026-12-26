@@ -115,15 +115,27 @@ sudo systemctl restart nginx
 
 Express is pre-configured with `TRUST_PROXY=loopback` so real student LAN IP addresses forwarded by Nginx are preserved for IP session locking, while preventing direct LAN clients on port `3000` from spoofing `X-Forwarded-For`.
 
+### Optional: Enable HTTPS / TLS on Shared Lab Switches
+To encrypt Examiner logins and session cookies over Ethernet LAN:
+```bash
+sudo mkdir -p /etc/nginx/ssl
+sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+  -keyout /etc/nginx/ssl/lab-portal.key \
+  -out /etc/nginx/ssl/lab-portal.crt \
+  -subj "/CN=192.168.10.10" \
+  -addext "subjectAltName=IP:192.168.10.10"
+```
+Then uncomment the `443 ssl` server block in `deploy/nginx.conf`, set `COOKIE_SECURE=true` in `.env`, and restart both Nginx and the portal.
+
 ---
 
 ## 6. Daily Multi-Batch Exam Checklist
-1. **Before Lab:** Log in to `/admin/login`.
+1. **Before Lab:** Log in to `/admin/login` and change the default password (`Admin@2026`) in **Institution Settings**.
    - Set **Institution Settings** (College Name, Department, prefix `2609`).
-   - Upload the master **Student Roster** (`.xlsx` / `.xls` / `.csv`) in **Students / Roster**.
+   - Upload the master **Student Roster** (`.xlsx` or `.csv`) in **Students / Roster**.
    - Create **Questions** with media attachments and tags (e.g., `Batch-1`, `Batch-2`, or `ALL`).
-   - Schedule batches in **Batch Scheduler** (e.g., `Batch 1: 09:00–10:30`, `Batch 2: 11:00–12:30`).
-2. **During Exam:** Monitor **Live Monitor** (`/admin`). Use **Unlock IP Session** if a PC crashes and a student moves to another seat. Use **+10 Min** if extra time is granted.
+   - Schedule batches in **Batch Scheduler** (Strict Roster Mode is enabled by default; optionally set a per-batch **Access PIN** to prevent pre-exam seat squatting).
+2. **During Exam:** Monitor **Live Monitor** (`/admin`). Use **Unlock IP Session** if a PC crashes and a student moves to another seat. Use **+10 Min** if extra time is granted. Review security actions in **Recent Examiner Audit Log** under **Institution Settings**.
 3. **After Exam:** Open **Post-Exam Archives** (`/admin/archives`) and click **Download All Batches for [Date] (.ZIP)** for a single archive containing `full_day_master_report.csv`, per-batch `batch_report.csv`, and all student folders.
 
 ---

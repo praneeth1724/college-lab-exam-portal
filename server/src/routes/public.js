@@ -1,5 +1,5 @@
 const express = require('express');
-const { resolveCurrentStudentBatch, serializeBatchPublic } = require('../utils/batchLogic');
+const { resolveCurrentStudentBatch, serializeBatchLoginView } = require('../utils/batchLogic');
 
 function createPublicRouter(db) {
   const router = express.Router();
@@ -13,7 +13,7 @@ function createPublicRouter(db) {
     });
   });
 
-  // Public institutional branding + auto-resolved current or next-today batch
+  // Minimal public branding + auto-resolved current/next-today batch (no internal tags/ranges exposed)
   router.get('/public/status', (req, res) => {
     const nowMs = Date.now();
     const settings = db
@@ -33,7 +33,7 @@ function createPublicRouter(db) {
         default_reg_prefix: '2609',
         default_max_upload_mb: 250,
       },
-      activeBatch: serializeBatchPublic(currentBatch, nowMs),
+      activeBatch: serializeBatchLoginView(currentBatch, nowMs),
     });
   });
 

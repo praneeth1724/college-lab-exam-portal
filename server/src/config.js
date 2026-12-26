@@ -38,6 +38,13 @@ function loadJwtSecret(dataDir) {
   return generated;
 }
 
+function deriveRoleSecret(masterSecret, role) {
+  return crypto
+    .createHmac('sha256', masterSecret)
+    .update(`lab-exam-portal:${role}:jwt`)
+    .digest('hex');
+}
+
 function parseTrustProxy(val) {
   if (val === undefined || val === null || val === '') return 'loopback';
   const str = String(val).trim();
@@ -45,6 +52,14 @@ function parseTrustProxy(val) {
   if (str === 'false') return false;
   if (/^\d+$/.test(str)) return Number(str);
   return str;
+}
+
+function parseAllowedOrigins(val) {
+  if (!val || typeof val !== 'string') return [];
+  return val
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
 }
 
 function createConfig() {
@@ -62,15 +77,28 @@ function createConfig() {
   ensureDir(SUBMISSIONS_DIR);
   ensureDir(TMP_IMPORTS_DIR);
 
+  const jwtSecret = loadJwtSecret(DATA_DIR);
+
   return {
     ROOT_DIR,
     PORT: Number(process.env.PORT) || 3000,
     HOST: process.env.HOST || '0.0.0.0',
     ADMIN_USERNAME: (process.env.ADMIN_USERNAME || 'admin').trim(),
     ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || 'Admin@2026',
-    JWT_SECRET: loadJwtSecret(DATA_DIR),
+    JWT_SECRET: jwtSecret,
+    ADMIN_JWT_SECRET: deriveRoleSecret(jwtSecret, 'admin'),
+    STUDENT_JWT_SECRET: deriveRoleSecret(jwtSecret, 'student'),
+    JWT_ISSUER: 'lab-exam-portal',
     COOKIE_SECURE: String(process.env.COOKIE_SECURE || 'false').toLowerCase() === 'true',
     TRUST_PROXY: parseTrustProxy(process.env.TRUST_PROXY),
+    ALLOWED_ORIGINS: parseAllowedOrigins(process.env.ALLOWED_ORIGINS),
+    ALLOW_MULTI_ACTIVE_BATCH_SELECT:
+      String(process.env.ALLOW_MULTI_ACTIVE_BATCH_SELECT || 'false').toLowerCase() === 'true',
+    MAX_OPEN_SESSIONS_PER_IP: Math.max(1, Number(process.env.MAX_OPEN_SESSIONS_PER_IP) || 3),
+    MIN_FREE_DISK_MB: Math.max(32, Number(process.env.MIN_FREE_DISK_MB) || 256),
+    ADMIN_LOGIN_MAX_ATTEMPTS: Math.max(1, Number(process.env.ADMIN_LOGIN_MAX_ATTEMPTS) || 5),
+    ADMIN_LOGIN_WINDOW_MS: Math.max(10_000, Number(process.env.ADMIN_LOGIN_WINDOW_MS) || 5 * 60 * 1000),
+    STUDENT_LOGIN_MAX_PER_MIN: Math.max(5, Number(process.env.STUDENT_LOGIN_MAX_PER_MIN) || 30),
     DB_PATH,
     DATA_DIR,
     STORAGE_DIR,
