@@ -1,0 +1,70 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #f4f6f9;
+    color: #0f172a;
+    min-height: 100%;
+  }
+
+  * {
+    border-color: #d8e0e8;
+  }
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-navy px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-academic focus:outline-none focus:ring-2 focus:ring-academic focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-md border border-borderSubtle bg-white px-4 py-2 text-sm font-semibold text-navy transition-colors hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-academic focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-crimsonErr px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-red-800 focus:outline-none focus:ring-2 focus:ring-crimsonErr focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-success {
+    @apply inline-flex items-center justify-center gap-2 rounded-md bg-emeraldOk px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 focus:outline-none focus:ring-2 focus:ring-emeraldOk focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .card {
+    @apply rounded-lg border border-borderSubtle bg-surface shadow-card;
+  }
+
+  .form-input {
+    @apply block w-full rounded-md border border-borderSubtle bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 transition-colors focus:border-academic focus:outline-none focus:ring-2 focus:ring-academic/20 disabled:bg-slate-100 disabled:text-slate-500;
+  }
+
+  .form-label {
+    @apply mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600;
+  }
+
+  .table-header-cell {
+    @apply px-3.5 py-2.5 text-left text-xs font-semibold uppercase tracking-wider text-slate-600 bg-slate-50 border-b border-borderSubtle whitespace-nowrap;
+  }
+
+  .table-cell {
+    @apply px-3.5 py-2.5 text-sm text-slate-800 border-b border-slate-100 align-middle;
+  }
+}
+
+/* Subtle institutional scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}

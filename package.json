@@ -1,0 +1,18 @@
+{
+  "name": "college-lab-exam-portal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline-first College Computer Lab Examination Portal for LAN environments (100+ concurrent students per batch)",
+  "scripts": {
+    "setup": "npm --prefix server install && npm --prefix client install",
+    "build": "npm --prefix client run build",
+    "start": "node server/src/index.js",
+    "dev:server": "node --watch server/src/index.js",
+    "dev:client": "npm --prefix client run dev",
+    "test": "npm --prefix server test",
+    "seed:demo": "node server/src/seedDemo.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
