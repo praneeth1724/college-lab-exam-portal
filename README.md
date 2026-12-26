@@ -23,7 +23,7 @@ A complete, production-ready, **100% offline-first** examination portal designed
 
 ## Tech Stack
 
-- **Backend (`/server`):** Node.js (v20+), Express.js, Socket.IO, `better-sqlite3` (WAL mode), `multer`, `archiver` v8, `exceljs`, `bcryptjs`, `jsonwebtoken`, `helmet`, `cors`, `dotenv`
+- **Backend (`/server`):** Node.js (v22+, works on Node 22/24/26 with prebuilt `better-sqlite3` v13 N-API binaries), Express.js, Socket.IO, `better-sqlite3` v13 (WAL mode), `multer` v2, `archiver` v8, `exceljs`, `bcryptjs`, `jsonwebtoken`, `helmet`, `cors`, `dotenv`
 - **Frontend (`/client`):** React 18, Vite, Tailwind CSS v3, `lucide-react`, `socket.io-client`, `axios`, `react-router-dom` v7
 - **Deployment (`/deploy`):** `nginx.conf` (optional LAN reverse proxy with rate limiting & TLS template) & `LAN_SETUP.md` (Windows & Linux static IP, firewall, and TLS guide)
 
